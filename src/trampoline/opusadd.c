@@ -1,0 +1,408 @@
+/*
+ * Additive Opus-in-Matroska (MKV / WebM) support for DaVinci Resolve --
+ * e9patch trampolines.  Kept apart from aacadd.c so the AAC patch set keeps
+ * using its shipped trampoline binary unchanged.
+ *
+ *   (compiled with e9compile.sh; see aacpatch/additive.py for the e9tool wiring)
+ */
+
+#include "stdlib.c"
+
+/* --- MKV / WebM: Opus (A_OPUS) ----------------------------------------- */
+/*
+ * The Matroska reader has no A_OPUS case at all, but Resolve ships its own
+ * Opus decoder class (used by the QuickTime path for the 'opus' fourcc).  These
+ * functions give A_OPUS a new codec_type (MKV_OPUS_TYPE) and route it through
+ * the MKV pipeline to that native decoder.  Every one returns 0 unless the
+ * track is Opus, so the original instruction runs unchanged for every other
+ * codec -- the same additive rule as the AAC functions above.
+ *
+ *   mkv_opus_parse   CodecID parser: accept "A_OPUS", fill the descriptor
+ *   mkv_opus_info    getCodecInfo: codec_type 8 -> 'opus' fourcc
+ *   mkv_opus_cookie  magic cookie: OpusHead (CodecPrivate) -> dOps (ISO-BMFF)
+ *   redirect         dispatch gate `cmp eax,7; ja reject`: let type 8 through
+ *   mkv_opus_ctor    decoder dispatch: construct the native Opus decoder
+ *   mkv_opus_index   sample index: send type 8 down the per-packet arm
+ *   mkv_opus_frames  ...and count each packet's samples from its TOC byte
+ */
+#define MKV_OPUS_TYPE   8
+#define OPUS_FRAME      0           /* 0 = variable: per-packet sample index (like FLAC/MP3) */
+
+static int mkv_variable_type(long rbx, unsigned int type)
+{
+    /* Opus always; AC-3 only when mkv_ac3_format switched it to variable
+       mode (frames-per-packet 0) -- otherwise stock fixed-mode behaviour. */
+    return type == 8 || (type == 3 && *(const int *)(rbx + 0x4c) == 0);
+}
+
+/* libc++ std::string at r12+0x78 (the track's CodecID). */
+static int mkv_codecid_eq(long r12, const char *s, long n)
+{
+    const unsigned char f = *(const unsigned char *)(r12 + 0x78);
+    const char *p;
+    long len, i;
+    if (f & 1) { len = *(const long *)(r12 + 0x80);
+                 p = *(const char **)(r12 + 0x88); }
+    else       { len = f >> 1; p = (const char *)(r12 + 0x79); }
+    if (len != n || !p) return 0;
+    for (i = 0; i < n; i++) if (p[i] != s[i]) return 0;
+    return 1;
+}
+
+/*
+ * Validate an OpusHead (RFC 7845 5.1) from untrusted CodecPrivate.  Returns the
+ * header length actually needed (19, or 21+channels for mapping families 1 and
+ * 255), or 0 if malformed.  Bounds are checked before every read.
+ */
+static long opus_head_len(const unsigned char *p, long n)
+{
+    static const char magic[8] = { 'O','p','u','s','H','e','a','d' };
+    long i, need;
+    if (!p || n < 19) return 0;
+    for (i = 0; i < 8; i++) if (p[i] != (unsigned char)magic[i]) return 0;
+    if ((p[8] >> 4) != 0) return 0;            /* major version must be 0 */
+    if (p[9] == 0) return 0;                   /* channel count */
+    if (p[18] == 0) return p[9] <= 2 ? 19 : 0; /* family 0: mono/stereo only */
+    if (p[18] != 1 && p[18] != 255) return 0;  /* the decoder's own limit */
+    need = 21 + (long)p[9];
+    return n >= need ? need : 0;
+}
+
+static long mkv_opus_head(long r12, const unsigned char **out)
+{
+    const unsigned char *cp = *(const unsigned char **)(r12 + 0x90);
+    const unsigned char *ce = *(const unsigned char **)(r12 + 0x98);
+    if (!cp || !ce || ce < cp) return 0;
+    *out = cp;
+    return opus_head_len(cp, ce - cp);
+}
+
+/*
+ * At the `jne skip` after the A_FLAC compare -- the 6-character CodecID arm,
+ * which is where "A_OPUS" lands and is dropped.  Fill the track descriptor at
+ * [rsp+0x30] the way the AAC/FLAC arms do and join the shared finalize.
+ * Layout (from the ASC/FLAC parsers): +0 track, +8 codec_type, +0xc channels,
+ * +0x10 bits (0x20 = float), +0x14 rate, +0x18 is_float, +0x1c channel layout,
+ * +0x24 frames per packet, +0x28 flag (1 for compressed codecs).
+ */
+void *mkv_opus_parse(long r12, long rsp, void *finalize)
+{
+    const unsigned char *h = (void *)0;
+    unsigned char *d = (unsigned char *)(rsp + 0x30);
+    int ch;
+    long i;
+
+    if (!mkv_codecid_eq(r12, "A_OPUS", 6)) return (void *)0;
+    if (!mkv_opus_head(r12, &h)) return (void *)0;   /* malformed: still drop */
+    ch = h[9];
+
+    for (i = 8; i < 0x2a; i++) d[i] = 0;
+    *(long *)(d + 0x00) = r12;
+    *(int  *)(d + 0x08) = MKV_OPUS_TYPE;
+    *(int  *)(d + 0x0c) = ch;
+    *(int  *)(d + 0x10) = 0x20;
+    *(int  *)(d + 0x14) = 48000;                 /* Opus always decodes at 48k */
+    d[0x18]             = 1;
+    *(int  *)(d + 0x1c) = ch == 1 ? 1 : ch == 2 ? 2 : -1;
+    *(int  *)(d + 0x24) = OPUS_FRAME;
+    d[0x28]             = 1;
+    return finalize;
+}
+
+/* getCodecInfo, at `mov eax,[rdi+0x30]` before the codec_type jump table. */
+void *mkv_opus_info(long rdi, long rsi, void *cont)
+{
+    if (*(const int *)(rdi + 0x30) != MKV_OPUS_TYPE) return (void *)0;
+    *(unsigned int *)(rsi + 8) = 0x6f707573u;    /* 'opus' */
+    return cont;
+}
+
+/*
+ * Magic cookie, at the non-AAC tail (rbx = out vector<u8>, rsi/rdx = the raw
+ * CodecPrivate).  The native decoder wants an ISO-BMFF 'dOps' body (big-endian,
+ * no magic), which is what the QuickTime path hands it; Matroska carries an
+ * OpusHead (little-endian, "OpusHead" magic).  Same fields, so convert.
+ * InputSampleRate is written as 48000 because the decoder checks it against the
+ * track rate, which is 48000 for Opus by definition.
+ */
+typedef void (*vec_assign_t)(long vec, const unsigned char *b,
+                             const unsigned char *e, long n);
+
+void *mkv_opus_cookie(long rax, long rbx, long rsi, long rdx,
+                      long assign, void *done)
+{
+    const unsigned char *h = (const unsigned char *)rsi;
+    unsigned char dops[11 + 2 + 255];
+    long hl, n = 11, i;
+
+    if ((unsigned int)rax != MKV_OPUS_TYPE) return (void *)0;
+    if (!h || (unsigned long)rdx < (unsigned long)rsi) return done;
+    hl = opus_head_len(h, rdx - rsi);
+    if (!hl) return done;                         /* empty cookie: defaults */
+
+    dops[0]  = 0;                                 /* version */
+    dops[1]  = h[9];                              /* OutputChannelCount */
+    dops[2]  = h[11]; dops[3] = h[10];            /* PreSkip, BE */
+    dops[4]  = 0x00; dops[5] = 0x00;              /* InputSampleRate = 48000 */
+    dops[6]  = 0xbb; dops[7] = 0x80;
+    dops[8]  = h[17]; dops[9] = h[16];            /* OutputGain, BE */
+    dops[10] = h[18];                             /* ChannelMappingFamily */
+    if (h[18] != 0) {
+        dops[11] = h[19];                         /* StreamCount */
+        dops[12] = h[20];                         /* CoupledCount */
+        for (i = 0; i < h[9]; i++) dops[13 + i] = h[21 + i];
+        n = 13 + h[9];
+    }
+    ((vec_assign_t)assign)(rbx, dops, dops + n, n);
+    return done;
+}
+
+/*
+ * Decoder dispatch, at `cmp eax,3` (the AAC arm already sits on `cmp eax,2`).
+ * For Opus: `new` the native decoder and construct it on the packet source at
+ * [rsp+0x20], exactly as the QuickTime 'opus' arm does, then join the shared
+ * post-construction path with r13 = decoder.
+ */
+typedef void *(*op_new_t)(unsigned long);
+typedef void  (*opus_ctor_t)(void *self, void *src);
+
+void *mkv_opus_ctor(long rax, long rsp, long *r13, long op_new, long size,
+                    long ctor, void *cont)
+{
+    void *src, *obj;
+    if ((unsigned int)rax != MKV_OPUS_TYPE) return (void *)0;
+    src = *(void **)(rsp + 0x20);
+    obj = ((op_new_t)op_new)((unsigned long)size);
+    ((opus_ctor_t)ctor)(obj, src);
+    *r13 = (long)obj;
+    return cont;
+}
+
+/*
+ * Sample index, at `cmp eax,7; ja <unknown>`.  Opus packets carry a variable
+ * number of samples (2.5..120 ms), so a fixed frames-per-packet is wrong for
+ * anything but the common 20 ms.  Route Opus to the arm MP3/FLAC use, which
+ * reads every packet's bytes; mkv_opus_frames below then counts its samples.
+ * The original stores r14 to [rsp+0x30] between here and that arm, so do the
+ * same before jumping.
+ */
+void *mkv_opus_index(long rax, long rbx, long rsp, long r14, void *target)
+{
+    if (!mkv_variable_type(rbx, (unsigned int)rax)) return (void *)0;
+    *(long *)(rsp + 0x30) = r14;
+    return target;
+}
+
+/*
+ * Samples in one Opus packet (RFC 6716 3.1): frame size from the TOC config,
+ * frame count from the TOC code (code 3: low 6 bits of the next byte).
+ * Returns 0 for an empty or malformed packet.
+ */
+static int opus_packet_samples(const unsigned char *p, long n)
+{
+    static const short silk[4] = { 480, 960, 1920, 2880 };
+    static const short celt[4] = { 120, 240, 480, 960 };
+    int cfg, fs, frames;
+    if (!p || n < 1) return 0;
+    cfg = p[0] >> 3;
+    if (cfg < 12)      fs = silk[cfg & 3];
+    else if (cfg < 16) fs = (cfg & 1) ? 960 : 480;
+    else               fs = celt[cfg & 3];
+    switch (p[0] & 3) {
+    case 0:  frames = 1; break;
+    case 1:
+    case 2:  frames = 2; break;
+    default: if (n < 2) return 0; frames = p[1] & 0x3f; break;
+    }
+    if (frames * fs > 5760) return 0;          /* > 120 ms: invalid */
+    return frames * fs;
+}
+
+/*
+ * At the per-packet sample count after the read (`mov eax,[rbx+0x30]`, where
+ * FLAC and MP3 branch to their own frame parsers).  The packet bytes are at
+ * [rsp+0x20], its length at [rsp+0x70].  Store the count where those parsers
+ * do ([rsp+0xc]), set r14/r13 as the original path would, and join it.
+ */
+/*
+ * Samples in one A_AC3 block: 1536 per syncframe, walking the syncframes by
+ * their size (ATSC A/52 Table 5.18, in 16-bit words).  0 if malformed.
+ */
+static int ac3_packet_samples(const unsigned char *p, long n)
+{
+    static const unsigned short w48[19] = { 64, 80, 96, 112, 128, 160, 192,
+        224, 256, 320, 384, 448, 512, 640, 768, 896, 1024, 1152, 1280 };
+    static const unsigned short w44[19] = { 69, 87, 104, 121, 139, 174, 208,
+        243, 278, 348, 417, 487, 557, 696, 835, 975, 1114, 1253, 1393 };
+    static const unsigned short w32[19] = { 96, 120, 144, 168, 192, 240, 288,
+        336, 384, 480, 576, 672, 768, 960, 1152, 1344, 1536, 1728, 1920 };
+    long i = 0, sz;
+    int frames = 0, fscod, code;
+    if (!p) return 0;
+    while (n - i >= 5 && frames < 64) {
+        if (p[i] != 0x0b || p[i + 1] != 0x77) break;
+        fscod = p[i + 4] >> 6; code = p[i + 4] & 0x3f;
+        if (fscod == 3 || code > 37) break;
+        sz = 2L * (fscod == 0 ? w48[code >> 1]
+                 : fscod == 1 ? w44[code >> 1] + (code & 1) : w32[code >> 1]);
+        frames++;
+        if (sz > n - i) break;            /* truncated last frame: count it */
+        i += sz;
+    }
+    return frames * 1536;
+}
+
+/* Samples in one MPEG audio frame from its header; 0 if not a header. */
+static int mpa_packet_samples(const unsigned char *p, long n)
+{
+    int ver, layer;
+    if (!p || n < 4 || p[0] != 0xff || (p[1] & 0xe0) != 0xe0) return 0;
+    ver = (p[1] >> 3) & 3;                /* 3 = MPEG-1, 2 = 2, 0 = 2.5 */
+    layer = (p[1] >> 1) & 3;              /* 3 = I, 2 = II, 1 = III */
+    if (ver == 1 || layer == 0) return 0;
+    if (layer == 3) return 384;
+    if (layer == 2 || ver == 3) return 1152;
+    return 576;                           /* Layer III, MPEG-2/2.5 */
+}
+
+void *mkv_opus_frames(long rbx, long rsp, long *r13, long *r14, void *cont)
+{
+    unsigned int type = *(const unsigned int *)(rbx + 0x30);
+    const unsigned char *pk = *(const unsigned char **)(rsp + 0x20);
+    long len = *(const long *)(rsp + 0x70);
+    long key = *(const long *)(rsp + 0x30);
+    int n;
+    if (type == 2) {
+        /* MP3: take over the stock count only when there is a CodecDelay
+           shift to fix up (a negative first key), else leave it alone. */
+        if (key >= 0 || *(const int *)(rbx + 0x4c) != 0) return (void *)0;
+        n = mpa_packet_samples(pk, len);
+        if (!n) return (void *)0;
+    } else {
+        if (!mkv_variable_type(rbx, type)) return (void *)0;
+        n = type == 8 ? opus_packet_samples(pk, len)
+                      : ac3_packet_samples(pk, len);
+    }
+    /* FFmpeg-backed codecs (AC-3, MP3) mishandle a negative first key (the
+       0.5 s seek pre-roll then swallows the clip start): key the first packet
+       at 0 and drop the delay from its length, so every later packet keeps
+       its exact CodecDelay-corrected place.  Opus keeps the negative key. */
+    if (type != 8 && key < 0) {
+        n += (int)key;
+        if (n < 1) n = 1;
+        key = 0;
+        *(long *)(rsp + 0x30) = 0;
+    }
+    *(int *)(rsp + 0x0c) = n;
+    *r14 = key;
+    *r13 = rsp + 0x40;
+    return cont;
+}
+
+/*
+ * Display name, at `mov eax,[r15+r13+8]` before the codec_type switch that
+ * fills the track's codec-name std::string at [rbx+0x38] ("AAC", "FLAC", ...;
+ * type 8 has no arm and the UI shows "DUMMY").  Mirror what the arms do: the
+ * binary's assign at `assign` is the LONG-mode (heap) path only, so call it
+ * only when the destination is already long; otherwise write the libc++
+ * short form in place (size<<1 in byte 0, chars from byte 1, NUL).
+ */
+typedef void (*str_assign_t)(long str, const char *s, long n);
+
+void *mkv_opus_name(long r15, long r13, long rbx, long assign, void *cont)
+{
+    static const char name[] = { 'O', 'p', 'u', 's', 0 };
+    unsigned char *str = (unsigned char *)(rbx + 0x38);
+    int i;
+    if (*(const int *)(r15 + r13 + 8) != MKV_OPUS_TYPE) return (void *)0;
+    if (str[0] & 1) {
+        ((str_assign_t)assign)((long)str, name, 4);
+    } else {
+        str[0] = 4 << 1;
+        for (i = 0; i < 5; i++) str[1 + i] = (unsigned char)name[i];
+    }
+    return cont;
+}
+
+/*
+ * Codec delay.  Matroska block timestamps include the encoder's priming
+ * samples, and the track's CodecDelay element (ns) says how much to subtract
+ * (Opus: == PreSkip; AC-3 and MP3 encoders write it too).  Resolve parses
+ * CodecDelay into the track (+0xd8) but never applies it, so these tracks land
+ * that much late: Opus 6.5 ms, AC-3 5.3 ms, MP3 ~23 ms with ffmpeg/libopus.
+ * (AAC is already compensated elsewhere and is left alone.)
+ * Placed right after each block's start position (in samples, r14) is
+ * computed: shift it back by CodecDelay.  The index keys are signed, so the
+ * first packet simply starts before 0 and sample 0 falls inside it -- what an
+ * MP4 edit list does.  Only for variable-frame tracks (per-packet index):
+ * Opus, MP3, and AC-3 once mkv_ac3_format has switched it.  rbx = the MKV
+ * track source; [rbx+0x28] = track, [rbx+0x3c] = sample rate.
+ */
+void mkv_opus_delay(long rbx, long *r14)
+{
+    unsigned int type = *(const unsigned int *)(rbx + 0x30);
+    unsigned long ns, sr;
+    long track, d = 0;
+    const unsigned char *h = (void *)0;
+
+    if (type != 2 && !mkv_variable_type(rbx, type)) return;
+    if (*(const int *)(rbx + 0x4c) != 0) return;      /* fixed mode: leave */
+    track = *(const long *)(rbx + 0x28);
+    if (!track) return;
+    ns = *(const unsigned long *)(track + 0xd8);
+    sr = *(const unsigned int *)(rbx + 0x3c);
+    if (ns && ns < 10000000000UL && sr && sr <= 768000)
+        d = (long)((ns * sr + 500000000UL) / 1000000000UL);
+    else if (type == 8 && mkv_opus_head(track, &h))
+        d = (long)(h[10] | (h[11] << 8));             /* Opus PreSkip */
+    *r14 -= d;
+    /* The FFmpeg-backed path (MP3, AC-3) mis-handles a negative first key:
+       its 0.5 s seek pre-roll then swallows the start of the clip.  That is
+       undone per packet in mkv_opus_frames (first packet keyed at 0, made
+       shorter by the delay).  Resolve's native Opus decoder handles the
+       negative key (an edit list, in effect) and keeps it. */
+}
+
+/* --- MKV: AC-3 sample format (A_AC3) ----------------------------------- */
+/*
+ * Stock Resolve 21.2.1 decodes A_AC3 in Matroska to noise.  Every other
+ * compressed MKV codec's header parser (ASC/AAC, MP3, FLAC) marks the track
+ * descriptor as 32-bit float (+0x10 = 0x20, +0x18 is_float = 1), which is what
+ * the FFmpeg decoder behind IOAudioFFMPEGCodec delivers.  The AC-3 parser
+ * fills channels/bits/rate/frames but never sets is_float, so the float
+ * samples are consumed as integers.  Placed at the shared finalize, which the
+ * AC-3 arm falls into right after its parser: for codec_type 3 only, mark the
+ * descriptor float32 like the others.  Returns nothing; the finalize runs.
+ */
+#define MKV_AC3_TYPE 3
+
+void mkv_ac3_format(long rsp)
+{
+    unsigned char *d = (unsigned char *)(rsp + 0x30);
+    if (*(const int *)(d + 0x08) != MKV_AC3_TYPE) return;
+    *(int *)(d + 0x10) = 0x20;
+    d[0x18] = 1;
+    /* Variable-frame mode (frames-per-packet 0), like MP3/FLAC/Opus.  In the
+       fixed mode the start-of-file pre-roll lands before packet 0 and the
+       first 0.5 s of audio is thrown away.  mkv_opus_index/_frames route
+       type 3 through the per-packet index when this field is 0. */
+    *(int *)(d + 0x24) = 0;
+}
+
+/* --- MP4/MOV: AC-3 sample format -------------------------------------- */
+/*
+ * The QuickTime sample-entry parser gives '.mp3' (and AAC) tracks 32-bit float
+ * output -- bits [trk+0x230] = 32, float flag bit 0 of [trk+0x21c] -- because
+ * the FFmpeg decoders behind them deliver float.  Resolve 21.2's 'ac-3' arm
+ * sets neither, so AC-3 in MP4/MOV opens as 16-bit integer and
+ * IOAudioFFMPEGCodec refuses every FLTP frame ("Failed to decode the audio
+ * samples").  Placed inside that arm (it runs for 'ac-3' only): do what the
+ * '.mp3' arm does.  Doing it on the track, not just on the decoder's format
+ * request, keeps the reader's buffers sized for the same 4-byte samples.
+ */
+void qt_ac3_track(long rbx)
+{
+    unsigned int *flags = (unsigned int *)(rbx + 0x21c);
+    *(unsigned int *)(rbx + 0x230) = 0x20;
+    *flags = (*flags & ~3u) | 1u;
+}
