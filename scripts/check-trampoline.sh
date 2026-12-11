@@ -37,7 +37,7 @@ done
 while read -r s; do
     [ -n "$s" ] || continue
     grep -qx "$s" <<<"$(printf '%s\n' $TRAMPOLINE_SYMS $ALLOWED_EXTRA)" && continue
-    printf '  \033[31mFAIL\033[0m  unexpected export %s (not built from src/trampoline/$SRC?)\n' "$s" >&2
+    printf '  \033[31mFAIL\033[0m  unexpected export %s (not built from src/trampoline/%s?)\n' "$s" "$SRC" >&2
     rc=1
 done <<<"$got"
 exit $rc

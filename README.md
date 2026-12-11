@@ -17,25 +17,42 @@ Based on [josephg/resolve-aacfix] (AAC for MP4/MOV/MKV), extended to **Resolve
 Sync was measured by rendering flash + beep test clips through Resolve, from the
 clip start and from mid-clip: every case above lands within 0.5 ms.
 
-```sh
-tar -xzf resolve-linux-patcher-*.tar.gz
-cd resolve-linux-patcher-*
-sudo ./aac-fix install          # close Resolve first
-./aac-fix status
-```
+## Install
 
-Download the tarball from [Releases](../../releases), or build it from source
-(below). It needs only `python3` and `binutils`; everything else is bundled.
-If `/opt/resolve` is owned by your user, `sudo` is not needed.
-
-To undo it completely:
+Close Resolve, then run:
 
 ```sh
-sudo ./aac-fix uninstall
+curl -fsSL https://github.com/Samuelzin-jgs/resolve-linux-patcher/releases/latest/download/install.sh | bash
 ```
 
-Re-run `./aac-fix install` after every Resolve update: an update replaces
-`bin/resolve`.
+The installer (English or Portuguese, from your locale):
+
+1. checks that `python3`, `binutils` and `curl` are present and finds Resolve
+   in `/opt/resolve` (`--root DIR` for elsewhere);
+2. downloads the latest release and verifies its SHA-256 before unpacking;
+3. waits for you to close Resolve if it is open, then patches it — a minute or
+   so; `sudo` is used only if Resolve is owned by root;
+4. offers to **re-apply the patch automatically after Resolve updates**: a
+   small systemd path unit notices when an update replaces `bin/resolve`,
+   waits for the update to finish, and patches again (with a desktop
+   notification). The kept originals are refreshed to the new version, so
+   uninstalling later restores the *updated* Resolve.
+
+Useful afterwards:
+
+```sh
+~/.local/share/resolve-linux-patcher/current/install.sh --status
+~/.local/share/resolve-linux-patcher/current/install.sh --uninstall
+```
+
+(`/usr/local/lib/resolve-linux-patcher/current/install.sh` when Resolve is
+root-owned.) Options: `--yes` (no questions), `--no-auto` (no watcher),
+`--version v0.2.0`, `--root DIR`.
+
+Prefer not to pipe into bash? Download the tarball from
+[Releases](../../releases), check it against its `.sha256`, unpack it and run
+`./install.sh`. The lower-level `./aac-fix install|uninstall|status` from
+upstream still works too.
 
 > **Almost all of this work — the reverse engineering, the binary patches, the
 > tooling, and these docs — was done by Claude** (Anthropic's Claude Code), in

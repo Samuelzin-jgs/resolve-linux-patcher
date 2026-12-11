@@ -179,25 +179,35 @@ jobs:
           files: |
             dist/*.tar.gz
             dist/*.tar.gz.sha256
+            install.sh
           generate_release_notes: true
           # A tag with a suffix (v0.1.0-rc1) is a dry run of this pipeline and
           # must not look like a finished release.
           prerelease: ${{ contains(github.ref_name, '-') }}
           body: |
-            Self-contained AAC fix for DaVinci Resolve Studio 21.x on Linux.
+            AAC, Opus and AC-3 audio for DaVinci Resolve Studio 21 on Linux.
+
+            **Install** (close Resolve first):
+
+            ```sh
+            curl -fsSL https://github.com/Samuelzin-jgs/resolve-linux-patcher/releases/latest/download/install.sh | bash
+            ```
+
+            The installer downloads this release, verifies its checksum,
+            patches `/opt/resolve`, and offers to re-apply the patch by itself
+            after Resolve updates. Undo everything with `install.sh --uninstall`.
+
+            Manual install from the tarball:
 
             ```sh
             tar -xzf resolve-linux-patcher-*.tar.gz
             cd resolve-linux-patcher-*
-            sudo ./aac-fix install          # patches /opt/resolve
-            ./aac-fix status
-            sudo ./aac-fix uninstall        # restores the originals
+            ./install.sh
             ```
 
-            Needs only `python3` and `binutils` — capstone, pyelftools, e9patch
-            and the AAC-enabled FFmpeg libraries are all bundled. Everything is
-            built here in a Rocky Linux 8 container (glibc 2.28), so it loads on
-            any platform Resolve 21 itself supports.
+            Needs only `python3`, `binutils` and `curl` — capstone, pyelftools,
+            e9patch and the AAC-enabled FFmpeg libraries are all bundled, built
+            in a Rocky Linux 8 container (glibc 2.28).
 
             **Close Resolve before installing.** See the README for the caveats,
             in particular: Studio only, tested on Resolve 21, `.mkv` needs a

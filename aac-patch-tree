@@ -278,6 +278,17 @@ apply_binary() {
             verify_backup "$R" || die "$bak already exists but is corrupt --
        refusing to overwrite or trust it.  Remove it by hand if you are sure
        $bin is the stock binary."
+            # An unpatched binary that differs from a sound backup means Resolve
+            # was updated (or reinstalled) since we last ran.  The binary there
+            # now IS the original; keeping the old backup would make `revert`
+            # install the previous Resolve version's binary over this one.
+            if [ "$(sha "$bin")" != "$(sha "$bak")" ]; then
+                cp -p "$bin" "$bak.tmp" || { rm -f "$bak.tmp"; die "failed to back up $bin (disk full?)"; }
+                mv -f "$bak.tmp" "$bak"
+                sha "$bak" > "$shafile.tmp" && mv -f "$shafile.tmp" "$shafile"
+                msg "Resolve was updated: refreshed the kept original ($BIN_BAK)"
+                RESOLVE_UPDATED=1
+            fi
         elif [ ! -f "$bak" ]; then
             # Write the backup atomically: a plain cp interrupted by Ctrl-C, a
             # full disk or an OOM kill leaves a TRUNCATED backup that a later
@@ -318,15 +329,33 @@ apply_binary() {
 }
 
 
+# After a Resolve update the update's own libraries replace ours, and the
+# backups in $LIB_BAK are the previous version's.  Refresh a backup only on
+# positive evidence that the lib there now is stock: the binary was just found
+# updated, AND the current libavcodec has no AAC decoder (so the update did
+# replace the library set -- an older release of this tool's libs, which do
+# have AAC, are never mistaken for originals).
+RESOLVE_UPDATED=0
+LIBS_STOCK=0                      # set once in apply_libs, before any lib is replaced
+lib_backup_stale() {              # $1 = root, $2 = lib name
+    [ "$LIBS_STOCK" = 1 ] || return 1
+    sha_eq "$1/libs/$2" "$1/$LIB_BAK/$2" && return 1
+    msg "Resolve was updated: refreshing kept original $2"
+    return 0
+}
+
 apply_libs() {
     local R="$1"
     local libs="$R/libs" bak="$R/$LIB_BAK" l cur
     [ "$KEEP" = keep ] && mkdir -p "$bak"
+    if [ "$RESOLVE_UPDATED" = 1 ] && ! lib_has_aac "$libs/${FFMPEG_LIBS[0]}"; then
+        LIBS_STOCK=1
+    fi
     for l in "${FFMPEG_LIBS[@]}"; do
         cur="$libs/$l"
         if [ ! -e "$cur" ]; then warn "expected lib missing, skipping: $l"; continue; fi
         if sha_eq "$cur" "$LIBS_SRC/$l"; then msg "lib already AAC-enabled: $l"; continue; fi
-        if [ "$KEEP" = keep ] && [ ! -e "$bak/$l" ]; then
+        if [ "$KEEP" = keep ] && { [ ! -e "$bak/$l" ] || lib_backup_stale "$R" "$l"; }; then
             # atomic, same reasoning as the binary backup above
             cp -p "$cur" "$bak/$l.tmp" || { rm -f "$bak/$l.tmp"; die "failed to back up $l (disk full?)"; }
             mv -f "$bak/$l.tmp" "$bak/$l"
