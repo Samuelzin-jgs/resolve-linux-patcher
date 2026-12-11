@@ -309,7 +309,8 @@ def resolve_opus(buf, em):
     str_assign = None
     for i in cs.disasm(buf[a4:a4 + 0x50], arm4):
         if i.mnemonic == "call":
-            str_assign = int(i.op_str, 0); break
+            str_assign = int(i.op_str, 0)
+            break
         if i.mnemonic in ("jmp", "ret"):
             break
     if str_assign is None:
@@ -493,12 +494,14 @@ def main(argv):
     if args.opus and not args.mkv:
         ap.error("--opus needs --mkv")
     if args.resolve_only:
-        buf = open(args.binary, "rb").read(); em = ElfMap(args.binary)
+        buf = open(args.binary, "rb").read()
+        em = ElfMap(args.binary)
         for name, d in (("quicktime", resolve_addresses(buf, em)),
                         ("mkv", resolve_mkv(buf, em) if args.mkv else {}),
                         ("opus", resolve_opus(buf, em) if args.opus else {})):
             for k, v in d.items():
-                print(f"  {name:9} {k:14} {v:#x}" if isinstance(v, int) else f"  {name:9} {k:14} {v}")
+                shown = f"{v:#x}" if isinstance(v, int) else f"{v}"
+                print(f"  {name:9} {k:14} {shown}")
         return 0
     try:
         a, cmd, res = apply(args.binary, args.out,
