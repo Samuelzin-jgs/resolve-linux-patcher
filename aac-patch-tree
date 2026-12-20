@@ -12,9 +12,11 @@
 #      paths (QuickTime + Matroska) and routing them to FFmpeg
 #   2. libs/libav*  -- Blackmagic's bundled FFmpeg has the AAC decoder compiled
 #      OUT; we drop in AAC-enabled builds with identical sonames
+# and it also installs IOPlugins/rlp_webm_plugin.dvcp.bundle, a WebM export
+# format (VP9 video + Opus audio) for the Deliver page.
 #
 # Usage:
-#   aac-patch-tree apply  [--originals keep|remove] [--no-mkv] [--no-opus] [--no-ac3] [-v] <ROOT>
+#   aac-patch-tree apply  [--originals keep|remove] [--no-mkv] [--no-opus] [--no-ac3] [--no-dvd] [--no-webm] [-v] <ROOT>
 #   aac-patch-tree revert <ROOT>
 #   aac-patch-tree status <ROOT>
 #
@@ -53,6 +55,9 @@ fi
 E9TOOL="${AAC_E9TOOL:-$PKG/vendor/e9patch/e9tool}"
 TRAMPOLINE="${AAC_TRAMPOLINE:-$PKG/vendor/aacadd}"
 LIBS_SRC="${AAC_LIBS:-$PKG/prebuilt/ffmpeg-aac}"
+# WebM (VP9 + Opus) export plugin, installed into Resolve's IOPlugins folder.
+PLUGIN_NAME="rlp_webm_plugin.dvcp.bundle"
+PLUGIN_SRC="$PKG/prebuilt/webm-plugin/$PLUGIN_NAME"
 FFMPEG_LIBS=(libavcodec.so.60.3.100 libavformat.so.60.3.100
              libavutil.so.58.2.100 libswscale.so.7.1.100)
 
@@ -64,6 +69,8 @@ KEEP=keep
 MKV=1
 OPUS=1
 AC3=1
+DVD=1
+WEBM=1
 VERBOSE=0
 
 msg()  { printf '  %s\n' "$*"; }
@@ -214,6 +221,7 @@ run_patch() {
     [ "$MKV" = 1 ] && args+=(--mkv)
     [ "$MKV" = 1 ] && [ "$OPUS" = 1 ] && args+=(--opus)
     [ "$AC3" = 1 ] && args+=(--ac3)
+    [ "$DVD" = 1 ] && args+=(--dvd)
     if [ "$VERBOSE" = 1 ]; then
         AAC_E9TOOL="$E9TOOL" AAC_TRAMPOLINE="$TRAMPOLINE" PYTHONPATH="$REPO:$PYLIBS" \
             "$PYTHON" -m aacpatch.additive "$src" -o "$out" "${args[@]}"
@@ -374,6 +382,26 @@ apply_libs() {
     fi
 }
 
+apply_plugin() {
+    local R="$1" dst="$1/IOPlugins/$PLUGIN_NAME"
+    if [ "$WEBM" != 1 ]; then
+        [ -e "$dst" ] && { rm -rf "$dst"; msg "removed WebM export plugin (--no-webm)"; }
+        return 0
+    fi
+    [ -d "$PLUGIN_SRC" ] || { warn "WebM export plugin not in this package, skipping"; return 0; }
+    if [ -d "$dst" ] && diff -rq "$PLUGIN_SRC" "$dst" >/dev/null 2>&1; then
+        msg "WebM export plugin already installed"; return 0
+    fi
+    mkdir -p "$R/IOPlugins"
+    # Copy beside, then swap: overwriting a .dvcp Resolve has mapped crashes it.
+    rm -rf "$dst.tmp" "$dst.old"
+    cp -r "$PLUGIN_SRC" "$dst.tmp" || { rm -rf "$dst.tmp"; die "failed to install the WebM plugin (disk full?)"; }
+    chmod -R u=rwX,go=rX "$dst.tmp"
+    [ "$(id -u)" -eq 0 ] && chown -R 0:0 "$dst.tmp" 2>/dev/null || true
+    [ -e "$dst" ] && mv -f "$dst" "$dst.old"
+    mv -f "$dst.tmp" "$dst"; rm -rf "$dst.old"
+    msg "installed WebM export plugin (VP9 + Opus): IOPlugins/$PLUGIN_NAME"
+}
 
 cmd_apply() {
     local R="$1"
@@ -381,6 +409,7 @@ cmd_apply() {
     info "Applying AAC fix to $R  (originals: $KEEP)"
     apply_binary "$R"
     apply_libs   "$R"
+    apply_plugin "$R"
     [ "$KEEP" = keep ] || warn "originals removed -- 'revert' will not work on this tree"
     info "Done."
 }
@@ -416,6 +445,9 @@ cmd_revert() {
         rmdir "$R/$LIB_BAK" 2>/dev/null || true
     else
         msg "no kept library originals to restore"
+    fi
+    if [ -e "$R/IOPlugins/$PLUGIN_NAME" ]; then
+        rm -rf "$R/IOPlugins/$PLUGIN_NAME"; msg "removed WebM export plugin"
     fi
     info "Done."
 }
@@ -454,6 +486,8 @@ cmd_status() {
         esac
     done
     [ -d "$R/$LIB_BAK" ] && msg "         library originals kept ($LIB_BAK/)"
+    if [ -d "$R/IOPlugins/$PLUGIN_NAME" ]; then msg "plugin:  WebM export (VP9 + Opus) installed"
+    else msg "plugin:  WebM export not installed"; fi
     # Our libavcodec does not export the three AVS3 helpers Blackmagic's does,
     # so it is not a drop-in for theirs on its own -- the four must match each
     # other.  A half-swapped set loads until something touches AV3A.
@@ -491,6 +525,8 @@ main() {
             --no-mkv)  MKV=0; shift ;;
             --no-opus) OPUS=0; shift ;;
             --no-ac3)  AC3=0; shift ;;
+            --no-dvd)  DVD=0; shift ;;
+            --no-webm) WEBM=0; shift ;;
             -v|--verbose) VERBOSE=1; shift ;;
             -h|--help) usage 0 ;;
             --*) die "unknown option: $1" ;;

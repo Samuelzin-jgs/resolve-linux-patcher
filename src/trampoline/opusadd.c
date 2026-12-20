@@ -406,3 +406,46 @@ void qt_ac3_track(long rbx)
     *(unsigned int *)(rbx + 0x230) = 0x20;
     *flags = (*flags & ~3u) | 1u;
 }
+
+/* --- QuickTime: MPEG-1/2 Layer I/II ('.mp1', '.mp2') -------------------- */
+/*
+ * The sample-entry fourcc switch has no '.mp2'/'.mp1' case, so such tracks fall
+ * into the default arm and are read as raw Linear PCM (noise / decode errors).
+ * Rename them to '.mp3' at the top of the switch: the '.mp3' arm and the
+ * FFmpeg MP3 decoder it leads to handle every MPEG audio layer (the frame
+ * header selects the layer), as MP2-in-MP4 ('mp4a' 0x6B) already shows.
+ */
+void qt_mpa_fourcc(long *rax)
+{
+    unsigned int f = (unsigned int)*rax;
+    if (f == 0x2e6d7032u || f == 0x2e6d7031u)   /* '.mp2', '.mp1' */
+        *rax = 0x2e6d7033;                       /* '.mp3' */
+}
+
+/* --- MKV: MPEG-1/2 Layer I/II audio (A_MPEG/L2, A_MPEG/L1) -------------- */
+/*
+ * The CodecID parser knows "A_MPEG/L3" only; L2/L1 fail its compare and the
+ * track is dropped.  At that compare's `jne drop`, send them to the MP3 arm
+ * (codec_type 2): its frame probe and the FFmpeg MP3 decoder read every MPEG
+ * audio layer from the frame header.
+ */
+void *mkv_mpa_undrop(long r12, void *mp3_arm)
+{
+    if (mkv_codecid_eq(r12, "A_MPEG/L2", 9) || mkv_codecid_eq(r12, "A_MPEG/L1", 9))
+        return mp3_arm;
+    return (void *)0;
+}
+
+/* --- MKV: MPEG-2 video (V_MPEG2) ---------------------------------------- */
+/*
+ * The video CodecID -> decoder-key mapper has no V_MPEG2 case and returns
+ * NULL ("unsupported"), though the same decoder key 'mpg2' serves MPEG-2 in
+ * MP4/MOV.  At its fallback string compares (rsi = track), answer "mpg2" and
+ * leave through the function's epilogue.
+ */
+void *mkv_mpeg2_video(long rsi, long *rax, long key, void *ret)
+{
+    if (!mkv_codecid_eq(rsi, "V_MPEG2", 7)) return (void *)0;
+    *rax = key;
+    return ret;
+}

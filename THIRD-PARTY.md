@@ -2,8 +2,8 @@
 
 The code in this repository is MIT-licensed (see `LICENSE`). Release tarballs
 additionally bundle prebuilt third-party binaries, listed here with their
-licenses and exact sources. Nothing is vendored into git — everything below is
-built from source by `.github/workflows/release.yml` (or `scripts/dev-setup.sh`),
+licenses and exact sources. Apart from the Resolve plugin SDK headers noted
+below, nothing third-party is vendored into git — everything is built from source by `.github/workflows/release.yml` (or `scripts/dev-setup.sh`),
 and the pins live in `scripts/versions.sh`.
 
 ## e9patch / E9Tool — GPL-3.0
@@ -33,7 +33,10 @@ e9patch is by Gregory J. Duck et al., National University of Singapore.
 - Source: <https://github.com/FFmpeg/FFmpeg>, tag `n6.0.1`
 - Build recipe: `src/ffmpeg/build-ffmpeg.sh` (reproducible; it is the exact
   script CI runs)
-- Local modification: `src/ffmpeg/patches/0001-av3a-demuxer-backport.patch`
+- Local modifications: `src/ffmpeg/patches/0001-av3a-demuxer-backport.patch`,
+  and `0002-resolve-nvenc-dts.patch`, which lets libavformat accept the
+  B-frame timestamps Resolve's NVENC export sends (without it H.264/H.265
+  NVIDIA renders to MKV and MOV fail with "Failed to write the video frame")
 
 This is a plain LGPL build: **no** `--enable-gpl`, **no** `--enable-nonfree`, no
 external codec libraries. AAC decode uses FFmpeg's own native decoder.
@@ -91,3 +94,25 @@ grounded in:
 > CSET 2022. <https://doi.org/10.1145/3546096.3546112>
 
 Cited, not redistributed.
+
+## WebM export plugin — libvpx and libopus, BSD-3-Clause
+
+`prebuilt/webm-plugin/rlp_webm_plugin.dvcp.bundle` in a release tarball, built
+by `src/vp9plugin/build-plugin.sh` with both libraries linked statically.
+
+- libvpx: <https://github.com/webmproject/libvpx>, see `LIBVPX_*` in
+  `scripts/versions.sh` (VP9 encoder only). Copyright (c) the WebM project authors.
+- libopus: <https://opus-codec.org>, see `OPUS_*` in `scripts/versions.sh`.
+  Copyright (c) Xiph.Org Foundation, Skype Limited, Octasic, Jean-Marc Valin,
+  Timothy B. Terriberry, CSIRO, Gregory Maxwell, Mark Borgerding, Erik de Castro Lopo.
+
+The plugin also links (dynamically) the LGPL FFmpeg libraries above, the ones
+installed into Resolve's `libs/`.
+
+## DaVinci Resolve IO Encode Plugin SDK — Blackmagic Design
+
+`src/vp9plugin/sdk/` holds unmodified copies of the SDK headers and C++ wrapper
+that ship with every DaVinci Resolve Studio install
+(`/opt/resolve/Developer/CodecPlugin/Examples/x264_encoder_plugin/`), so the
+plugin builds without a Resolve install. They are © Blackmagic Design; see
+`src/vp9plugin/sdk/README.md`.

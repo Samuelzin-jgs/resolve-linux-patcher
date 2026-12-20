@@ -24,3 +24,5 @@ resolve.orig
 *.aac-orig
 *.run
 *.deb
+/_plugin/
+/src/vp9plugin/build/

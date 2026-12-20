@@ -90,6 +90,14 @@ done
 printf 'FFmpeg %s, LGPL-2.1+, built with src/ffmpeg/build-ffmpeg.sh\nsource: %s\n' \
     "$FFMPEG_TAG" "$FFMPEG_REPO" > "$DEST/prebuilt/ffmpeg-aac/SOURCE"
 
+PLUGIN=rlp_webm_plugin.dvcp.bundle
+[ -f "$ROOT/prebuilt/webm-plugin/$PLUGIN/Contents/Linux-x86-64/rlp_webm_plugin.dvcp" ] || \
+    die "missing prebuilt/webm-plugin/$PLUGIN (run scripts/dev-setup.sh plugin)"
+mkdir -p "$DEST/prebuilt/webm-plugin"
+cp -a "$ROOT/prebuilt/webm-plugin/$PLUGIN" "$DEST/prebuilt/webm-plugin/"
+printf 'WebM export plugin from src/vp9plugin; libvpx %s and libopus %s linked statically (BSD-3-Clause)\n' \
+    "$LIBVPX_VERSION" "$OPUS_VERSION" > "$DEST/prebuilt/webm-plugin/SOURCE"
+
 # --- re-verify the payload we just staged.  A release that ships libs without
 # AAC, or tools that will not load on Rocky 8, is worse than no release: the
 # patcher would succeed and the user would get silence.
@@ -105,6 +113,8 @@ fi
 MAX_GLIBC="$MAX_GLIBC" "$HERE/check-ffmpeg-libs.sh" "$DEST/prebuilt/ffmpeg-aac"
 "$HERE/check-trampoline.sh" "$DEST/vendor/aacadd"
 "$HERE/check-trampoline.sh" "$DEST/vendor/opusadd"
+"$HERE/check-elf-compat.sh" "$MAX_GLIBC" \
+    "$DEST/prebuilt/webm-plugin/$PLUGIN/Contents/Linux-x86-64/rlp_webm_plugin.dvcp"
 
 # --- integrity manifest.  aac-patch-tree refuses to run if this does not match,
 # so a tampered or truncated download cannot be applied to /opt/resolve.

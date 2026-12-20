@@ -20,7 +20,8 @@ jobs:
             scripts/*.sh \
             tools/make-testdata.sh tools/cov-run \
             tools/run-resolve-gdb tools/run-resolve-trace \
-            src/ffmpeg/build-ffmpeg.sh
+            src/ffmpeg/build-ffmpeg.sh src/vp9plugin/build-plugin.sh \
+            tools/sync/make-clips.sh
 
       - uses: actions/setup-python@v5
         with: { python-version: '3.11' }

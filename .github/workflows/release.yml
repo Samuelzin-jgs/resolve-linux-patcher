@@ -61,6 +61,17 @@ jobs:
           path: prebuilt/ffmpeg-aac/
           retention-days: 7
 
+      # The WebM (VP9 + Opus) export plugin links against the FFmpeg just built,
+      # so it is built in this job, in the same glibc 2.28 container.
+      - name: build WebM plugin
+        run: ./scripts/dev-setup.sh plugin
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: webm-plugin
+          path: prebuilt/webm-plugin/
+          retention-days: 7
+
   # --------------------------------------------------------------- e9patch
   e9patch:
     # Same as the ffmpeg job: dev-setup.sh containerises the build itself, so
@@ -123,6 +134,8 @@ jobs:
       - uses: actions/download-artifact@v4
         with: { name: ffmpeg-aac, path: prebuilt/ffmpeg-aac }
       - uses: actions/download-artifact@v4
+        with: { name: webm-plugin, path: prebuilt/webm-plugin }
+      - uses: actions/download-artifact@v4
         with: { name: e9patch, path: vendor }
       - uses: actions/download-artifact@v4
         with: { name: pylibs, path: vendor/pylibs }
@@ -133,7 +146,9 @@ jobs:
       # here would risk dirtying the tree, which make-release.sh checks for
       # before it uses `git archive`.
       - name: restore exec bits on artifacts
-        run: chmod +x vendor/e9patch/e9patch vendor/e9patch/e9tool
+        run: |
+          chmod +x vendor/e9patch/e9patch vendor/e9patch/e9tool
+          chmod +x prebuilt/webm-plugin/*/Contents/Linux-x86-64/*.dvcp
 
       - name: build tarball
         run: |
@@ -185,7 +200,8 @@ jobs:
           # must not look like a finished release.
           prerelease: ${{ contains(github.ref_name, '-') }}
           body: |
-            AAC, Opus and AC-3 audio for DaVinci Resolve Studio 21 on Linux.
+            AAC, Opus, AC-3 and DVD (MPEG-1/2 audio) import, plus WebM (VP9 + Opus)
+            export, for DaVinci Resolve Studio 21 on Linux.
 
             **Install** (close Resolve first):
 

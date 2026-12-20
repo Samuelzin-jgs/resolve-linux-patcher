@@ -74,7 +74,7 @@ RUN dnf -y -q install dnf-plugins-core \
         || dnf config-manager --set-enabled crb \
         || dnf config-manager --set-enabled PowerTools) \
     && dnf -y -q install \
-        git make gcc gcc-c++ nasm binutils zlib-devel \
+        git make gcc gcc-c++ libstdc++-static nasm binutils zlib-devel \
         diffutils findutils perl python3 tar xz which vim-common \
     && nasm -v \
     && dnf clean all

@@ -30,7 +30,8 @@ import sys
 from capstone import Cs, CS_ARCH_X86, CS_MODE_64
 
 from .elfmap import ElfMap
-from .sites import SIGNATURES, MKV_SIGNATURES, OPUS_SIGNATURES, cmp_imm_reg
+from .sites import (SIGNATURES, MKV_SIGNATURES, OPUS_SIGNATURES, DVD_SIGNATURES,
+                    cmp_imm_reg)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -117,10 +118,15 @@ def resolve_addresses(buf, em):
         fmt_site = va(_sig("qt_ac3_entry").locate(buf, em) + 10)
     except LookupError:
         fmt_site = None
+    try:   # top of the sample-entry fourcc switch (+6: `mov edx,'lpcm'`)
+        mpa_site = va(_sig("qt_fourcc_switch").locate(buf, em) + 6)
+    except LookupError:
+        mpa_site = None
 
     return {
         "qt_ac3_site": ac3_site,
         "qt_fmt_site": fmt_site,
+        "qt_mpa_site": mpa_site,
         # gate1: match the '.mp3' cmp; AAC -> FFmpeg handler (the '.mp3' je target)
         "g1_site":    va(g1),
         "g1_reg":     g1_reg,
@@ -337,6 +343,55 @@ def resolve_opus(buf, em):
     )
 
 
+def resolve_dvd(buf, em):
+    """Locate the DVD-in-Matroska sites (A_MPEG/L2, V_MPEG2)."""
+    cs = Cs(CS_ARCH_X86, CS_MODE_64)
+    sig = {s.name: s.locate(buf, em) for s in DVD_SIGNATURES}
+
+    def va(o):
+        return em.off_to_va(o)
+
+    def insn_at(addr):
+        o = em.va_to_off(addr)
+        i = next(cs.disasm(buf[o:o + 15], addr, count=1), None)
+        if i is None:
+            raise LookupError(f"undecodable instruction at {addr:#x}")
+        return i
+
+    jne = insn_at(va(sig["dvd_mpa"] + 24))
+    arm = insn_at(jne.address + jne.size)
+    if jne.mnemonic != "jne" or (arm.mnemonic, arm.op_str) != ("mov", "eax, 2"):
+        raise LookupError(f"dvd_mpa: unexpected code at {jne.address:#x}")
+
+    # The mapper's epilogue: the first unconditional jmp after the site.
+    site = va(sig["dvd_vkey"])
+    a, ret = site, None
+    for _ in range(40):
+        i = insn_at(a)
+        if i.mnemonic == "jmp" and i.op_str.startswith("0x"):
+            ret = int(i.op_str, 16)
+            break
+        a += i.size
+    if ret is None or insn_at(ret).op_str != "rsp, 8":
+        raise LookupError(f"dvd_vkey: no `add rsp,8` epilogue after {site:#x}")
+
+    # The 'mpg2' decoder key MP4/MOV MPEG-2 maps to (a NUL-delimited string).
+    k = buf.find(b"\0mpg2\0")
+    if k < 0:
+        raise LookupError("dvd: no 'mpg2' decoder key string")
+    return {"mpa_site": jne.address, "mpa_arm": arm.address,
+            "vkey_site": site, "vkey_ret": ret, "mpg2_key": va(k + 1)}
+
+
+def dvd_patch_args(d):
+    b = OPUS_TRAMPOLINE_BIN
+    return ["-M", f"addr={d['mpa_site']:#x}",
+            "-P", f"before if mkv_mpa_undrop(r12,{d['mpa_arm']:#x})@{b} goto",
+            "-M", f"addr={d['vkey_site']:#x}",
+            "-P", (f"before if mkv_mpeg2_video(rsi,&rax,{d['mpg2_key']:#x},"
+                   f"{d['vkey_ret']:#x})@{b} goto")]
+
+
 def opus_patch_args(o):
     """e9tool -M/-P clauses for Opus in Matroska.  Each trampoline returns 0
     unless the track is Opus, so the original instruction runs otherwise."""
@@ -369,7 +424,7 @@ def opus_patch_args(o):
 
 
 def build_patch_args(a, mkv_addrs=None, probe_addr=None, mkv=False,
-                     probe_tag=1, probe_reg="r15", qt_ac3=False):
+                     probe_tag=1, probe_reg="r15", qt_ac3=False, dvd=False):
     """The e9tool -M/-P argument list for the additive patches."""
     b = TRAMPOLINE_BIN
 
@@ -394,6 +449,12 @@ def build_patch_args(a, mkv_addrs=None, probe_addr=None, mkv=False,
                  "-P", R(a["g1_reg"], AC3_FOURCC, a["g1_target"]),
                  "-M", f"addr={a['qt_fmt_site']:#x}",
                  "-P", f"before qt_ac3_track(rbx)@{OPUS_TRAMPOLINE_BIN}"]
+    if dvd:
+        if not a.get("qt_mpa_site"):
+            raise LookupError("dvd: sample-entry fourcc switch not found")
+        # '.mp2'/'.mp1' -> '.mp3' before the switch, so MP2 is not read as PCM
+        args += ["-M", f"addr={a['qt_mpa_site']:#x}",
+                 "-P", f"before qt_mpa_fourcc(&rax)@{OPUS_TRAMPOLINE_BIN}"]
     args += [
         "-M", f"addr={a['b_site']:#x}",
         "-P", R("rdi", AAC_CODEC_ID, a["copy"]),
@@ -422,7 +483,7 @@ def build_patch_args(a, mkv_addrs=None, probe_addr=None, mkv=False,
 
 
 def apply(src, out, probe_addr=None, mkv=False, probe_tag=1, probe_reg="r15",
-          opus=False, ac3=False):
+          opus=False, ac3=False, dvd=False):
     buf = open(src, "rb").read()
     em = ElfMap(src)
     a = resolve_addresses(buf, em)                 # raises if a site is missing
@@ -432,12 +493,16 @@ def apply(src, out, probe_addr=None, mkv=False, probe_tag=1, probe_reg="r15",
     if probe_addr is not None:
         _e9compile(PROBE_SRC, PROBE_BIN)
     patch_args = build_patch_args(a, mkv_addrs, probe_addr, mkv,
-                                  probe_tag, probe_reg, qt_ac3=ac3)
+                                  probe_tag, probe_reg, qt_ac3=ac3, dvd=dvd)
     if opus:
         if not os.path.isfile(OPUS_TRAMPOLINE_BIN):
             raise FileNotFoundError(f"Opus trampoline not found: {OPUS_TRAMPOLINE_BIN}")
         patch_args += opus_patch_args(opus_addrs)
         a = dict(a, **{"opus_" + k: v for k, v in opus_addrs.items()})
+    if dvd and mkv:
+        dvd_addrs = resolve_dvd(buf, em)
+        patch_args += dvd_patch_args(dvd_addrs)
+        a = dict(a, **{"dvd_" + k: v for k, v in dvd_addrs.items()})
     if ac3 and mkv:
         if not os.path.isfile(OPUS_TRAMPOLINE_BIN):
             raise FileNotFoundError(f"MKV trampoline not found: {OPUS_TRAMPOLINE_BIN}")
@@ -484,6 +549,10 @@ def main(argv):
                     help="also fix AC-3: in MP4/MOV (21.2 dropped 'ac-3' from "
                          "the fourcc dispatch) and, with --mkv, A_AC3 in "
                          "Matroska (decoded to noise: never marked float32)")
+    ap.add_argument("--dvd", action="store_true",
+                    help="also fix DVD codecs: MPEG-1/2 Layer I/II audio "
+                         "('.mp2'/'.mp1', read as PCM noise) in MP4/MOV; with "
+                         "--mkv also A_MPEG/L2 audio and V_MPEG2 video")
     ap.add_argument("--resolve-only", action="store_true",
                     help="locate and print every address, patch nothing")
     ap.add_argument("--mkv", action="store_true",
@@ -498,7 +567,9 @@ def main(argv):
         em = ElfMap(args.binary)
         for name, d in (("quicktime", resolve_addresses(buf, em)),
                         ("mkv", resolve_mkv(buf, em) if args.mkv else {}),
-                        ("opus", resolve_opus(buf, em) if args.opus else {})):
+                        ("opus", resolve_opus(buf, em) if args.opus else {}),
+                        ("dvd", resolve_dvd(buf, em)
+                         if args.dvd and args.mkv else {})):
             for k, v in d.items():
                 shown = f"{v:#x}" if isinstance(v, int) else f"{v}"
                 print(f"  {name:9} {k:14} {shown}")
@@ -507,7 +578,7 @@ def main(argv):
         a, cmd, res = apply(args.binary, args.out,
                             probe_addr=args.probe_mkv, mkv=args.mkv,
                             probe_tag=args.probe_tag, probe_reg=args.probe_reg,
-                            opus=args.opus, ac3=args.ac3)
+                            opus=args.opus, ac3=args.ac3, dvd=args.dvd)
     except Exception as e:
         # locate/parse failure -> unknown/unsupported build (or bad input).
         # Refuse cleanly: never emit a partially-patched binary.

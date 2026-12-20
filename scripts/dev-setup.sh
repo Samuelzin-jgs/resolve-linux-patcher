@@ -138,11 +138,14 @@ do_ffmpeg() {
         mkdir -p "$(dirname "$src")"
         git clone -q --depth 1 --branch "$FFMPEG_TAG" "$FFMPEG_REPO" "$src"
     fi
-    # Re-apply the AV3A backport from scratch each time, so a half-applied tree
-    # from an interrupted run can't silently produce a lib without AV3A.
-    info "Applying the AV3A demuxer backport"
+    # Re-apply the patches from scratch each time, so a half-applied tree from
+    # an interrupted run can't silently produce a lib without one of them.
+    info "Applying src/ffmpeg/patches (AV3A backport, Resolve NVENC dts fix)"
     git -C "$src" checkout -q -- . && git -C "$src" clean -qfd
-    git -C "$src" apply "$ROOT/src/ffmpeg/patches/0001-av3a-demuxer-backport.patch"
+    local p
+    for p in "$ROOT"/src/ffmpeg/patches/*.patch; do
+        git -C "$src" apply "$p"
+    done
 
     info "Building FFmpeg (this takes a while)"
     FFMPEG_SRC="$src" \
@@ -159,13 +162,29 @@ do_ffmpeg() {
     "$ROOT/scripts/check-ffmpeg-libs.sh" "$ROOT/prebuilt/ffmpeg-aac"
 }
 
-what=("$@"); [ ${#what[@]} -gt 0 ] || what=(pylibs e9patch ffmpeg)
+do_plugin() {
+    # WebM (VP9 + Opus) export plugin.  Links against the FFmpeg built by
+    # do_ffmpeg, so that has to have run first; build-plugin.sh containerises.
+    need curl
+    local prefix="${FFMPEG_PREFIX:-$ROOT/_ffmpeg/install}"
+    [ -f "$prefix/include/libavformat/avformat.h" ] || die "no FFmpeg build at $prefix (run: dev-setup.sh ffmpeg)"
+    info "Building the WebM export plugin"
+    FFMPEG_PREFIX="$prefix" PLUGIN_BUILD="${PLUGIN_BUILD:-$ROOT/_plugin/build}" \
+    PLUGIN_OUT="$ROOT/prebuilt/webm-plugin" \
+        "$ROOT/src/vp9plugin/build-plugin.sh"
+    "$ROOT/scripts/check-elf-compat.sh" "$MAX_GLIBC" \
+        "$ROOT/prebuilt/webm-plugin/rlp_webm_plugin.dvcp.bundle/Contents/Linux-x86-64/rlp_webm_plugin.dvcp"
+    msg "prebuilt/webm-plugin/rlp_webm_plugin.dvcp.bundle"
+}
+
+what=("$@"); [ ${#what[@]} -gt 0 ] || what=(pylibs e9patch ffmpeg plugin)
 for w in "${what[@]}"; do
     case "$w" in
         e9patch) do_e9patch ;;
         pylibs)  do_pylibs ;;
         ffmpeg)  do_ffmpeg ;;
-        *) die "unknown component: $w (want e9patch | pylibs | ffmpeg)" ;;
+        plugin)  do_plugin ;;
+        *) die "unknown component: $w (want e9patch | pylibs | ffmpeg | plugin)" ;;
     esac
 done
 info "Done."

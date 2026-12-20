@@ -88,6 +88,13 @@ SIGNATURES = [
         kind="ref",
         desc="QuickTime sample entry: 'ac-3' arm (no bits/float set)",
     ),
+    Signature(
+        name="qt_fourcc_switch",
+        # xor r15d,r15d ; bswap r13d ; mov edx,'lpcm' ; cmp eax,'lcpf'
+        pattern="45 31 ff 41 0f cd ba 6d 63 70 6c 3d 6c 63 70 66",
+        kind="ref",
+        desc="QuickTime sample entry: top of the fourcc switch (default 'lpcm')",
+    ),
 
     # GATE 1 -- dispatch.  Anchor on the stable '.mp3' branch: both '.mp3' and
     # 'flac' jump to the same IOAudioFFMPEGCodec handler that AAC must reach.
@@ -360,5 +367,32 @@ OPUS_SIGNATURES = [
         pattern="66 0f 3a 0b c0 0b f2 4c 0f 2c f0 89 c8 48 89 84 24 90 00 00 00",
         kind="ref",
         desc="block start (samples) -- Opus CodecDelay is subtracted here",
+    ),
+]
+
+
+# --- DVD codecs in Matroska (--dvd with --mkv) ------------------------------
+#
+# MPEG-1/2 Layer I/II audio and MPEG-2 video: the MKV reader recognises
+# A_MPEG/L3 and the MP4/MOV path already decodes MPEG-2 ('mpg2'), but neither
+# A_MPEG/L2 nor V_MPEG2 has a CodecID case.  Located-only, as above.
+
+DVD_SIGNATURES = [
+    # movabs rsi,'A_MPEG/L'; xor rdx,rsi; movzx ecx,[rcx+8]; xor rcx,'3';
+    # or rcx,rdx; jne <drop>   -- +24 is the jne, +30 the MP3 arm.
+    Signature(
+        name="dvd_mpa",
+        pattern=("48 be 41 5f 4d 50 45 47 2f 4c 48 31 f2 0f b6 49 08 "
+                 "48 83 f1 33 48 09 d1 0f 85 ?? ?? ?? ??"),
+        kind="ref",
+        desc="A_MPEG/L3 CodecID compare; L2/L1 fall into its jne",
+    ),
+    # Video CodecID -> decoder key: mov r14,rsi; lea rbx,[rsi+0x78];
+    # lea rsi,[rip+..]; mov rdi,rbx; call <string==>   -- the fallback compares.
+    Signature(
+        name="dvd_vkey",
+        pattern="49 89 f6 48 8d 5e 78 48 8d 35 ?? ?? ?? ?? 48 89 df e8",
+        kind="ref",
+        desc="MKV video CodecID mapper, fallback string compares (rsi = track)",
     ),
 ]

@@ -1,7 +1,9 @@
 # resolve-linux-patcher
 
-Fixes **audio decode in DaVinci Resolve Studio 21.x on Linux**: AAC, Opus, and
-AC-3, in the containers Resolve should already read.
+Fixes **audio decode in DaVinci Resolve Studio 21.x on Linux**: AAC, Opus,
+AC-3 and DVD (MPEG-1/2) audio, in the containers Resolve should already read;
+fixes H.264/H.265 NVIDIA export to MKV/MOV; and adds **WebM (VP9 + Opus)
+export**.
 
 Based on [josephg/resolve-aacfix] (AAC for MP4/MOV/MKV), extended to **Resolve
 21.2.1** and to codecs that stock Resolve 21.2.1 gets wrong or does not read:
@@ -13,6 +15,15 @@ Based on [josephg/resolve-aacfix] (AAC for MP4/MOV/MKV), extended to **Resolve
 | **AC-3** in `.mkv` / `.webm` | loud noise | plays, in sync (2.0 and 5.1) |
 | **AC-3** in `.mp4` / `.mov` | silent | plays, in sync (2.0 and 5.1) |
 | MP3 in `.mkv` | +23 ms late | in sync (Matroska `CodecDelay` honoured) |
+| **MPEG-1/2 audio (MP2, DVD)** in `.mov` / `.mp4` | "Linear PCM" noise | plays, in sync |
+| **MPEG-1/2 audio (MP2, DVD)** in `.mkv` | not imported | plays, in sync |
+
+Export:
+
+| Deliver page | Stock Resolve 21.2.1 | With this patch |
+|---|---|---|
+| H.264 / H.265 **NVIDIA** in **MKV** / **MOV** | fails ~40 frames in: "Failed to write the video frame" | renders, in sync |
+| **WebM** — VP9 video + Opus audio | not offered | new format (plugin), in sync |
 
 Sync was measured by rendering flash + beep test clips through Resolve, from the
 clip start and from mid-clip: every case above lands within 0.5 ms.
@@ -108,7 +119,15 @@ Please read these before installing.
 - **Not tested:** E-AC-3 (`ec-3`/`A_EAC3`), DTS, Vorbis.
 - **MP3 in MKV:** synced, but the first ~23 ms of the clip are the encoder's
   priming silence.
-- To leave a part out: `./aac-patch-tree --no-opus` / `--no-ac3`.
+- To leave a part out: `./aac-patch-tree --no-opus` / `--no-ac3` / `--no-dvd` /
+  `--no-webm`.
+- **WebM export:** Format → WebM, Codec → VP9 (constant quality or target bit
+  rate, speed 0–8), audio → Opus (32–510 kb/s). 8-bit 4:2:0, Opus mono or stereo
+  at 48 kHz only. VP9 is offered only in WebM: Resolve's own MP4/MOV writers leave
+  the VP9 configuration box empty and its MKV writer refuses plugin codecs.
+- **Not supported yet:** `.vob` import (Resolve rejects the extension before
+  opening the file — remux to `.mkv`/`.mov` first) and MPEG-2 *video* in `.mkv`
+  (MPEG-2 in `.mov`/`.mp4` works in stock Resolve).
 - **Does not work:** raw `.aac` (ADTS), `.ts`, `.flv`, `.latm`, MXF. These use
   other decoder classes inside Resolve that have not been analysed. See
   [`docs/further-work.md`](docs/further-work.md) — the groundwork makes them much

@@ -30,7 +30,15 @@ FFMPEG_LIBS="libavcodec.so.60.3.100 libavformat.so.60.3.100 libavutil.so.58.2.10
 TRAMPOLINE_SYMS="redirect build5 aac_esds_fix mkv_undrop mkv_asc"
 # ...and the second trampoline (src/trampoline/opusadd.c): Opus in Matroska,
 # AC-3 in Matroska and in MP4/MOV, Matroska CodecDelay.
-OPUS_TRAMPOLINE_SYMS="mkv_opus_parse mkv_opus_info mkv_opus_cookie mkv_opus_ctor mkv_opus_index mkv_opus_name mkv_opus_delay mkv_opus_frames mkv_ac3_format qt_ac3_track"
+OPUS_TRAMPOLINE_SYMS="mkv_opus_parse mkv_opus_info mkv_opus_cookie mkv_opus_ctor mkv_opus_index mkv_opus_name mkv_opus_delay mkv_opus_frames mkv_ac3_format qt_ac3_track qt_mpa_fourcc mkv_mpa_undrop mkv_mpeg2_video"
+
+# Static dependencies of the WebM export plugin (src/vp9plugin).
+LIBVPX_VERSION=1.15.2
+LIBVPX_URL=https://github.com/webmproject/libvpx/archive/refs/tags/v$LIBVPX_VERSION.tar.gz
+LIBVPX_SHA256=26fcd3db88045dee380e581862a6ef106f49b74b6396ee95c2993a260b4636aa
+OPUS_VERSION=1.5.2
+OPUS_URL=https://downloads.xiph.org/releases/opus/opus-$OPUS_VERSION.tar.gz
+OPUS_SHA256=65c1d2f78b9f2fb20082c38cbe47c951ad5839345876e46941612ee87f9a7ce1
 
 # Container image providing MAX_GLIBC.  Builds run inside this whenever the host
 # glibc is newer, so a local build produces the same shippable libraries CI does.
