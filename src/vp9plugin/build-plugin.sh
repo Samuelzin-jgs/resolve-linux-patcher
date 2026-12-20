@@ -83,7 +83,7 @@ make -s -C "$HERE" clean
 make -s -C "$HERE" \
     FFMPEG_INC="$FFMPEG_PREFIX/include" FFMPEG_LIB="$FFMPEG_PREFIX/lib" \
     VPX_LIBS="$DEPS/lib/libvpx.a" OPUS_LIBS="$DEPS/lib/libopus.a" \
-    EXTRA_CXXFLAGS="-I$DEPS/include" >&2
+    EXTRA_CXXFLAGS="-I$DEPS/include -I$DEPS/include/opus" >&2
 rm -rf "$OUT/rlp_webm_plugin.dvcp.bundle"
 cp -r "$HERE/build/rlp_webm_plugin.dvcp.bundle" "$OUT/"
 info "$OUT/rlp_webm_plugin.dvcp.bundle"
