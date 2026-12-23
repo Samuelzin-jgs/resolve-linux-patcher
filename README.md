@@ -126,8 +126,8 @@ Please read these before installing.
   at 48 kHz only. VP9 is offered only in WebM: Resolve's own MP4/MOV writers leave
   the VP9 configuration box empty and its MKV writer refuses plugin codecs.
 - **Not supported yet:** `.vob` import (Resolve rejects the extension before
-  opening the file — remux to `.mkv`/`.mov` first) and MPEG-2 *video* in `.mkv`
-  (MPEG-2 in `.mov`/`.mp4` works in stock Resolve).
+  opening the file — remux to `.mkv`/`.mov` first). MPEG-2 *video* in `.mkv`
+  (`V_MPEG2`) now imports, through the same decoder as MPEG-2 in `.mov`.
 - **Does not work:** raw `.aac` (ADTS), `.ts`, `.flv`, `.latm`, MXF. These use
   other decoder classes inside Resolve that have not been analysed. See
   [`docs/further-work.md`](docs/further-work.md) — the groundwork makes them much
@@ -144,6 +144,31 @@ Please read these before installing.
 - **No warranty.** This modifies a large proprietary binary in place. It keeps a
   verified backup and refuses to restore a corrupt one, but you should be able to
   reinstall Resolve if you need to.
+
+## VapourSynth effects (experimental)
+
+`src/vsofx` is an OpenFX plugin that runs VapourSynth filters inside Resolve:
+**QTGMC Deinterlace** (all presets, field order auto/TFF/BFF), **NNEDI3 Upscale**
+(1.5x–4x, quality presets) and one effect per filter found in your VapourSynth
+install (it was built against [Hybrid]'s set). It is not in the installer yet:
+build it with `make -C src/vsofx`, copy `build/rlp_vapoursynth.ofx.bundle` to
+`/usr/OFX/Plugins/`, and put the VapourSynth plugins and scripts under
+`~/.local/share/resolve-linux-patcher/vapoursynth/` (`site/vapoursynth/plugins`,
+`vsscripts`). The VapourSynth workers (not Resolve) share a memory cap, 4 GB
+by default: set it with any effect's **VapourSynth memory (GB)** control. It is a
+systemd user slice, `rlp-vs.slice`, that the plugin creates on first use.
+
+For QTGMC the effect must see the untouched fields:
+- untick **Clip Attributes → Enable Deinterlacing** (Resolve turns it on for
+  interlaced clips and deinterlaces before any effect);
+- on the Edit page set the clip's **Scaling** to **Crop** (otherwise Resolve
+  resizes to the timeline first and the fields are blended), then upscale with
+  NNEDI3 after QTGMC;
+- on the Fusion page the comp runs once per clip frame, so QTGMC gives
+  same-rate output there; double rate needs the Edit page and a timeline at
+  twice the clip's frame rate.
+
+[Hybrid]: https://www.selur.de/
 
 ## Licensing
 

@@ -374,7 +374,7 @@ OPUS_SIGNATURES = [
 # --- DVD codecs in Matroska (--dvd with --mkv) ------------------------------
 #
 # MPEG-1/2 Layer I/II audio and MPEG-2 video: the MKV reader recognises
-# A_MPEG/L3 and the MP4/MOV path already decodes MPEG-2 ('mpg2'), but neither
+# A_MPEG/L3 and the MP4/MOV path already decodes MPEG-2 ('m2v1'), but neither
 # A_MPEG/L2 nor V_MPEG2 has a CodecID case.  Located-only, as above.
 
 DVD_SIGNATURES = [
@@ -394,5 +394,30 @@ DVD_SIGNATURES = [
         pattern="49 89 f6 48 8d 5e 78 48 8d 35 ?? ?? ?? ?? 48 89 df e8",
         kind="ref",
         desc="MKV video CodecID mapper, fallback string compares (rsi = track)",
+    ),
+    # The Matroska video decoder's codec-registry lookups,
+    # registry_find(reg, type=esi, fourcc=rdx, ...): MPEG-2 is registered for
+    # the QuickTime type only.  Each pattern ends at the `call`; the patch goes
+    # on the instruction after `mov esi, <type>`.
+    # lea rcx,[rsp+0x48]; mov rdi,r12; mov esi,r13d; mov rdx,rbp; call  (format)
+    Signature(
+        name="dvd_reg_fmt",
+        pattern="48 8d 4c 24 48 4c 89 e7 44 89 ee 48 89 ea e8",
+        kind="ref",
+        desc="MKV video format: registry lookup, fourcc spilled at [rsp+0x10]",
+    ),
+    # mov rdi,[rsp+0x48]; mov esi,r13d; lea rdx,[rsp+0x50]; call  (codec info)
+    Signature(
+        name="dvd_reg_info",
+        pattern="48 8b 7c 24 48 44 89 ee 48 8d 54 24 50 e8",
+        kind="ref",
+        desc="MKV video codec info: registry lookup, fourcc in r12",
+    ),
+    # mov rdi,r15; mov esi,ebp; mov rdx,r13; call  (decoder)
+    Signature(
+        name="dvd_reg_dec",
+        pattern="4c 89 ff 89 ee 4c 89 ea e8",
+        kind="ref",
+        desc="MKV video decoder: registry lookup, fourcc in r12",
     ),
 ]

@@ -439,8 +439,8 @@ void *mkv_mpa_undrop(long r12, void *mp3_arm)
 /* --- MKV: MPEG-2 video (V_MPEG2) ---------------------------------------- */
 /*
  * The video CodecID -> decoder-key mapper has no V_MPEG2 case and returns
- * NULL ("unsupported"), though the same decoder key 'mpg2' serves MPEG-2 in
- * MP4/MOV.  At its fallback string compares (rsi = track), answer "mpg2" and
+ * NULL ("unsupported"), though the codec registry has MPEG-2 under 'm2v1'
+ * (MPEG-2 in MOV).  At its fallback string compares (rsi = track), answer "m2v1" and
  * leave through the function's epilogue.
  */
 void *mkv_mpeg2_video(long rsi, long *rax, long key, void *ret)
@@ -448,4 +448,25 @@ void *mkv_mpeg2_video(long rsi, long *rax, long key, void *ret)
     if (!mkv_codecid_eq(rsi, "V_MPEG2", 7)) return (void *)0;
     *rax = key;
     return ret;
+}
+
+/*
+ * The codec registry is searched by (container type, fourcc), and MPEG-2
+ * ('m2v1') is registered for the QuickTime type (0x2000) only, not for the
+ * Matroska reader's (0x200e): even with V_MPEG2 mapped, every lookup fails
+ * and the track is dropped (error 9).  At the Matroska video decoder's three
+ * lookups, search MPEG-2 under the QuickTime type; its FFmpeg MPEG-2 decoder
+ * takes the elementary stream as MKV stores it.
+ */
+#define QT_REGISTRY_TYPE 0x2000
+
+void mkv_mpeg2_regtype(long fourcc, long *rsi, long key)
+{
+    if (fourcc == key) *rsi = QT_REGISTRY_TYPE;
+}
+
+/* The same, where the fourcc pointer is spilled at [rsp+0x10]. */
+void mkv_mpeg2_regtype_sp(long rsp, long *rsi, long key)
+{
+    mkv_mpeg2_regtype(*(const long *)(rsp + 0x10), rsi, key);
 }

@@ -26,3 +26,4 @@ resolve.orig
 *.deb
 /_plugin/
 /src/vp9plugin/build/
+/src/vsofx/build/

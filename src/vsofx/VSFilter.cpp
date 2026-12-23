@@ -1,0 +1,974 @@
+// OpenFX effects for DaVinci Resolve that run VapourSynth filters: QTGMC,
+// NNEDI3 and one effect per filter of the catalog (Hybrid's plugins and
+// scripts).  The filtering runs in rlp_vs_server.py, one process per effect
+// instance over a socketpair, so a crash there cannot take Resolve down; source
+// frames are fetched from the host only when VapourSynth asks for them.
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <spawn.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <climits>
+#include <cmath>
+#include <cstdarg>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <memory>
+#include <sstream>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "ofxsImageEffect.h"
+
+extern char** environ;
+
+#define kGrouping "resolve-linux-patcher"
+#define kIdPrefix "io.github.samuelzin-jgs.rlp."
+
+namespace {
+
+const char* const kPresets[] = { "Placebo", "Very Slow", "Slower", "Slow", "Medium", "Fast",
+                                 "Faster", "Very Fast", "Super Fast", "Ultra Fast", "Draft" };
+const char* const kFormats[] = { "YUV444P16", "YUV420P16", "YUV444P8", "YUV420P8",
+                                 "YUV444PS", "RGB48", "RGBS", "GRAY16" };
+
+std::string logPath()
+{
+    const char* home = getenv("HOME");
+    return std::string(home ? home : "/tmp") + "/.cache/rlp-vsofx.log";
+}
+
+void logf(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
+void logf(const char* fmt, ...)
+{
+    FILE* f = fopen(logPath().c_str(), "a");
+    if (!f) return;
+    va_list ap;
+    va_start(ap, fmt);
+    vfprintf(f, fmt, ap);
+    va_end(ap);
+    fputc('\n', f);
+    fclose(f);
+}
+
+std::string scriptPath()
+{
+    Dl_info info;
+    if (!dladdr(reinterpret_cast<void*>(&logPath), &info) || !info.dli_fname) return "";
+    std::string dir = info.dli_fname;
+    return dir.substr(0, dir.rfind('/')) + "/../Resources/rlp_vs_server.py";
+}
+
+std::string runtimeDir()
+{
+    if (const char* d = getenv("RLP_VS_DIR")) return d;
+    const char* home = getenv("HOME");
+    return std::string(home ? home : "") + "/.local/share/resolve-linux-patcher/vapoursynth";
+}
+
+std::string jsonStr(const std::string& v)
+{
+    std::string o = "\"";
+    for (unsigned char c : v) {
+        if (c == '"' || c == '\\') {
+            o += '\\';
+            o += char(c);
+        } else if (c < 0x20) {
+            char b[8];
+            snprintf(b, sizeof b, "\\u%04x", c);
+            o += b;
+        } else {
+            o += char(c);
+        }
+    }
+    return o + "\"";
+}
+
+// Start the worker with python3 from a clean environment (Resolve's points at
+// its own libraries).  fd: the child's stdin/stdout, or -1 for none.
+// Run a command and wait; its exit status, or -1.
+int runWait(std::vector<std::string> args)
+{
+    std::vector<char*> argv;
+    for (auto& a : args) argv.push_back(&a[0]);
+    argv.push_back(nullptr);
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_addopen(&fa, 1, logPath().c_str(), O_WRONLY | O_CREAT | O_APPEND, 0644);
+    posix_spawn_file_actions_addopen(&fa, 2, logPath().c_str(), O_WRONLY | O_CREAT | O_APPEND, 0644);
+    pid_t pid;
+    int st = -1;
+    const int rc = posix_spawnp(&pid, argv[0], &fa, nullptr, argv.data(), environ);
+    posix_spawn_file_actions_destroy(&fa);
+    if (rc != 0 || waitpid(pid, &st, 0) != pid) return -1;
+    return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+}
+
+// All workers run in rlp-vs.slice, whose MemoryMax caps them together (not
+// Resolve). Created on first use with 4 GB; false if there is no systemd.
+bool workerSlice()
+{
+    static int ok = -1;
+    if (ok >= 0) return ok;
+    const char* home = getenv("HOME");
+    if (!home) {
+        ok = 0;
+        return false;
+    }
+    const std::string dir = std::string(home) + "/.config/systemd/user", path = dir + "/rlp-vs.slice";
+    if (access(path.c_str(), R_OK) != 0) {
+        runWait({ "mkdir", "-p", dir });
+        if (FILE* f = fopen(path.c_str(), "w")) {
+            fputs("# VapourSynth workers of the rlp_vapoursynth OpenFX plugin, all together.\n"
+                  "# Set from Resolve with the effects' \"VapourSynth memory\" control.\n"
+                  "[Slice]\nMemoryMax=4G\nMemorySwapMax=0\n", f);
+            fclose(f);
+        }
+        runWait({ "systemctl", "--user", "daemon-reload" });
+    }
+    ok = runWait({ "systemctl", "--user", "cat", "rlp-vs.slice" }) == 0; // fails without a user bus
+    if (!ok) logf("no systemd user session: VapourSynth memory is not capped");
+    return ok;
+}
+
+void setWorkerMemory(int gb)
+{
+    if (!workerSlice()) return;
+    const int rc = runWait({ "systemctl", "--user", "set-property", "rlp-vs.slice",
+                             "MemoryMax=" + std::to_string(gb) + "G", "MemorySwapMax=0" });
+    logf("VapourSynth memory cap set to %d GB (rc %d)", gb, rc);
+}
+
+pid_t spawnWorker(int fd, const std::vector<std::string>& extra)
+{
+    const std::string script = scriptPath();
+    if (script.empty()) return -1;
+    std::vector<std::string> env;
+    for (char** e = environ; *e; ++e)
+        if (strncmp(*e, "LD_LIBRARY_PATH=", 16) && strncmp(*e, "LD_PRELOAD=", 11) &&
+            strncmp(*e, "PYTHONHOME=", 11) && strncmp(*e, "PYTHONPATH=", 11))
+            env.push_back(*e);
+    std::vector<char*> envp;
+    for (auto& s : env) envp.push_back(&s[0]);
+    envp.push_back(nullptr);
+
+    std::vector<std::string> args = { "python3", "-I", script };
+    if (fd >= 0 && workerSlice())
+        args.insert(args.begin(), { "systemd-run", "--user", "--scope", "--quiet", "--slice=rlp-vs.slice" });
+    args.insert(args.end(), extra.begin(), extra.end());
+    std::vector<char*> argv;
+    for (auto& s : args) argv.push_back(&s[0]);
+    argv.push_back(nullptr);
+
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    if (fd >= 0) {
+        posix_spawn_file_actions_adddup2(&fa, fd, 0);
+        posix_spawn_file_actions_adddup2(&fa, fd, 1);
+    }
+    posix_spawn_file_actions_addopen(&fa, 2, logPath().c_str(), O_WRONLY | O_CREAT | O_APPEND, 0644);
+    pid_t pid = -1;
+    const int rc = posix_spawnp(&pid, argv[0], &fa, nullptr, argv.data(), envp.data());
+    posix_spawn_file_actions_destroy(&fa);
+    return rc == 0 ? pid : -1;
+}
+
+// --------------------------------------------------------------- worker
+
+class Worker
+{
+public:
+    ~Worker() { stop(); }
+
+    bool running() const { return m_Fd >= 0; }
+
+    bool start()
+    {
+        int sv[2];
+        if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) != 0) return false;
+        m_Pid = spawnWorker(sv[1], {});
+        close(sv[1]);
+        if (m_Pid < 0) {
+            close(sv[0]);
+            return false;
+        }
+        m_Fd = sv[0];
+        return true;
+    }
+
+    void stop()
+    {
+        if (m_Fd >= 0) close(m_Fd);
+        m_Fd = -1;
+        if (m_Pid > 0) {
+            kill(m_Pid, SIGTERM);
+            waitpid(m_Pid, nullptr, 0);
+        }
+        m_Pid = -1;
+    }
+
+    bool send(char tag, const void* data, uint64_t len)
+    {
+        char hdr[9];
+        hdr[0] = tag;
+        memcpy(hdr + 1, &len, 8);
+        return writeAll(hdr, 9) && writeAll(data, len);
+    }
+
+    bool recv(char& tag, std::vector<char>& data)
+    {
+        char hdr[9];
+        if (!readAll(hdr, 9)) return false;
+        tag = hdr[0];
+        uint64_t len;
+        memcpy(&len, hdr + 1, 8);
+        data.resize(len);
+        return readAll(data.data(), len);
+    }
+
+private:
+    bool writeAll(const void* p, uint64_t n)
+    {
+        const char* c = static_cast<const char*>(p);
+        while (n) {
+            // MSG_NOSIGNAL: a dead worker must not SIGPIPE Resolve.
+            const ssize_t k = ::send(m_Fd, c, n, MSG_NOSIGNAL);
+            if (k <= 0) return false;
+            c += k;
+            n -= k;
+        }
+        return true;
+    }
+
+    bool readAll(void* p, uint64_t n)
+    {
+        char* c = static_cast<char*>(p);
+        while (n) {
+            const ssize_t k = ::read(m_Fd, c, n);
+            if (k <= 0) return false;
+            c += k;
+            n -= k;
+        }
+        return true;
+    }
+
+    pid_t m_Pid = -1;
+    int m_Fd = -1;
+};
+
+// --------------------------------------------------------------- catalog
+
+struct Arg
+{
+    std::string name, type, def; // type: int float bool str expr
+    bool required;
+};
+
+struct Entry
+{
+    std::string id, label, group, hint;
+    std::vector<Arg> args;
+};
+
+std::vector<Entry> g_Catalog;
+
+std::vector<std::string> splitTabs(const std::string& line)
+{
+    std::vector<std::string> f;
+    std::stringstream ss(line);
+    std::string x;
+    while (std::getline(ss, x, '\t')) f.push_back(x);
+    return f;
+}
+
+void loadCatalog()
+{
+    const std::string path = runtimeDir() + "/catalog.tsv";
+    if (access(path.c_str(), R_OK) != 0) {
+        // First load: let the worker list the filters (a few seconds, once).
+        const pid_t pid = spawnWorker(-1, { "--catalog", path });
+        if (pid > 0) waitpid(pid, nullptr, 0);
+    }
+    std::ifstream in(path);
+    std::string line;
+    while (std::getline(in, line)) {
+        const auto f = splitTabs(line);
+        if (f.size() >= 4 && f[0] == "E")
+            g_Catalog.push_back({ f[1], f[2], f[3], f.size() > 4 ? f[4] : "", {} });
+        else if (f.size() >= 5 && f[0] == "A" && !g_Catalog.empty())
+            g_Catalog.back().args.push_back({ f[1], f[2], f[3], f[4] == "1" });
+    }
+    logf("catalog: %zu filters from %s", g_Catalog.size(), path.c_str());
+}
+
+void addChoice(OFX::ImageEffectDescriptor& d, OFX::PageParamDescriptor* page, const char* name, const char* label,
+               const char* hint, const std::vector<const char*>& opts, int def)
+{
+    OFX::ChoiceParamDescriptor* p = d.defineChoiceParam(name);
+    p->setLabels(label, label, label);
+    p->setHint(hint);
+    for (const char* o : opts) p->appendOption(o);
+    p->setDefault(def);
+    p->setAnimates(false);
+    page->addChild(*p);
+}
+
+void addCommon(OFX::ImageEffectDescriptor& d, OFX::PageParamDescriptor* page)
+{
+    addChoice(d, page, "srcsize", "Source area",
+              "Auto finds the picture by its alpha. For SD on an HD timeline set the clip's Input Scaling "
+              "to \"Center crop with no resizing\" and its pixel aspect to Square so the effect gets the "
+              "original lines",
+              { "Auto", "720x576", "720x480", "720x486", "Whole frame" }, 0);
+    OFX::IntParamDescriptor* m = d.defineIntParam("memgb");
+    m->setLabels("VapourSynth memory (GB)", "VapourSynth memory (GB)", "VapourSynth memory (GB)");
+    m->setHint("Memory cap for all VapourSynth effects together (not Resolve); applies when you change it");
+    m->setDefault(4);
+    m->setRange(1, 256);
+    m->setDisplayRange(1, 32);
+    m->setAnimates(false);
+    page->addChild(*m);
+    OFX::PushButtonParamDescriptor* b = d.definePushButtonParam("restart");
+    b->setLabels("Restart VapourSynth", "Restart VapourSynth", "Restart VapourSynth");
+    b->setHint("Drop cached frames, e.g. after changing the clip under the effect");
+    page->addChild(*b);
+}
+
+void describeCommon(OFX::ImageEffectDescriptor& d, const std::string& label, const std::string& group,
+                    const std::string& hint)
+{
+    d.setLabels(label, label, label);
+    d.setPluginGrouping(group);
+    d.setPluginDescription(hint);
+    d.addSupportedContext(OFX::eContextFilter);
+    d.addSupportedBitDepth(OFX::eBitDepthFloat);
+    d.setSingleInstance(false);
+    d.setHostFrameThreading(false);
+    d.setSupportsMultiResolution(false);
+    d.setSupportsTiles(false);
+    d.setTemporalClipAccess(true);
+    d.setRenderTwiceAlways(false);
+    d.setSupportsMultipleClipPARs(false);
+    d.setRenderThreadSafety(OFX::eRenderInstanceSafe);
+}
+
+OFX::PageParamDescriptor* describeClips(OFX::ImageEffectDescriptor& d)
+{
+    OFX::ClipDescriptor* src = d.defineClip(kOfxImageEffectSimpleSourceClipName);
+    src->addSupportedComponent(OFX::ePixelComponentRGBA);
+    src->setTemporalClipAccess(true);
+    src->setSupportsTiles(false);
+    OFX::ClipDescriptor* dst = d.defineClip(kOfxImageEffectOutputClipName);
+    dst->addSupportedComponent(OFX::ePixelComponentRGBA);
+    dst->setSupportsTiles(false);
+    return d.definePageParam("Controls");
+}
+
+} // namespace
+
+// --------------------------------------------------------------- effect base
+
+class VSEffect : public OFX::ImageEffect
+{
+public:
+    explicit VSEffect(OfxImageEffectHandle h) : ImageEffect(h)
+    {
+        m_Dst = fetchClip(kOfxImageEffectOutputClipName);
+        m_Src = fetchClip(kOfxImageEffectSimpleSourceClipName);
+        m_SrcSize = fetchChoiceParam("srcsize");
+    }
+
+    void render(const OFX::RenderArguments& args) override;
+    void doRender(const OFX::RenderArguments& args);
+
+    // Resolve hands out only the frames an effect declares (others come back
+    // black), so ask for a window wide enough for temporal filters.
+    void getFramesNeeded(const OFX::FramesNeededArguments& args, OFX::FramesNeededSetter& set) override
+    {
+        int step = 1;
+        config(args.time, step);
+        const OfxRangeD r = { args.time - kRadius * step, args.time + kRadius * step };
+        set.setFramesNeeded(*m_Src, r);
+    }
+    static constexpr int kRadius = 16; // source frames each side; QTGMC Placebo needs ~10
+
+    void changedParam(const OFX::InstanceChangedArgs& args, const std::string& name) override
+    {
+        if (name == "restart") {
+            m_Worker.stop();
+            m_Config.clear();
+        } else if (name == "memgb" && args.reason == OFX::eChangeUserEdit) {
+            int gb;
+            fetchIntParam("memgb")->getValue(gb);
+            setWorkerMemory(gb);
+        }
+    }
+
+protected:
+    // The mode-specific JSON fields (without braces) for this frame, and the
+    // number of timeline frames per source frame (2 for double-rate QTGMC).
+    virtual std::string config(double time, int& step) = 0;
+
+    OFX::Clip* m_Dst;
+    OFX::Clip* m_Src;
+    // Resolve's Fusion page renders field "none" and one call per clip frame;
+    // the Edit page renders field "both" at the timeline's rate.
+    bool m_ClipRate = false;
+
+private:
+    struct Rect { int x, y, w, h; }; // OFX coordinates (y up), relative to image bounds
+
+    Rect sourceRect(OFX::Image* src, int W, int H, int mode);
+    bool exchange(const std::string& cfg, int64_t n, const Rect& r, double t0, int step,
+                  std::vector<char>& out, std::string& err);
+    void sendFrame(int64_t k, const Rect& r, double t0, int step);
+
+    OFX::ChoiceParam* m_SrcSize;
+    Worker m_Worker;
+    std::string m_Config;
+};
+
+VSEffect::Rect VSEffect::sourceRect(OFX::Image* src, int W, int H, int mode)
+{
+    static const int sizes[][2] = { { 0, 0 }, { 720, 576 }, { 720, 480 }, { 720, 486 } };
+    if (mode >= 1 && mode <= 3) {
+        const int w = std::min(sizes[mode][0], W), h = std::min(sizes[mode][1], H);
+        return { (W - w) / 2, (H - h) / 2, w, h };
+    }
+    if (mode == 0 && src) {
+        // Auto: the picture of an unscaled clip is opaque, Resolve's padding
+        // around it is not.
+        const OfxRectI b = src->getBounds();
+        int x1 = W, x2 = -1, y1 = H, y2 = -1;
+        for (int y = 0; y < H; ++y) {
+            const float* p = static_cast<const float*>(src->getPixelAddress(b.x1, b.y1 + y));
+            if (!p) continue;
+            for (int x = 0; x < W; ++x)
+                if (p[4 * x + 3] > 0.001f) {
+                    x1 = std::min(x1, x);
+                    x2 = std::max(x2, x);
+                    y1 = std::min(y1, y);
+                    y2 = std::max(y2, y);
+                }
+        }
+        if (x2 >= x1 && y2 >= y1) {
+            // Keep the field parity: even height, counted from the top row.
+            const int w = (x2 - x1 + 1) & ~1, h = (y2 - y1 + 1) & ~1;
+            return { x1, y2 + 1 - h, w, h };
+        }
+    }
+    return { 0, 0, W & ~1, H & ~1 };
+}
+
+void VSEffect::sendFrame(int64_t k, const Rect& r, double t0, int step)
+{
+    std::unique_ptr<OFX::Image> img(m_Src->fetchImage(t0 + double(k) * step));
+    if (!img) {
+        m_Worker.send('F', nullptr, 0);
+        return;
+    }
+    const OfxRectI b = img->getBounds();
+    const size_t plane = size_t(r.w) * r.h;
+    std::vector<float> buf(3 * plane);
+    for (int row = 0; row < r.h; ++row) {
+        // Worker rows run top-down, OFX rows bottom-up.
+        const float* p = static_cast<const float*>(img->getPixelAddress(b.x1 + r.x, b.y1 + r.y + r.h - 1 - row));
+        if (!p) continue;
+        for (int x = 0; x < r.w; ++x)
+            for (int c = 0; c < 3; ++c) buf[c * plane + size_t(row) * r.w + x] = p[4 * x + c];
+    }
+    m_Worker.send('F', buf.data(), buf.size() * sizeof(float));
+}
+
+bool VSEffect::exchange(const std::string& cfg, int64_t n, const Rect& r, double t0, int step,
+                        std::vector<char>& out, std::string& err)
+{
+    if (!m_Worker.running()) {
+        m_Config.clear();
+        if (!m_Worker.start()) {
+            err = "cannot start python3 (VapourSynth worker)";
+            return false;
+        }
+    }
+    // Serve frame requests until the worker answers `want`.
+    auto pump = [&](char want) {
+        char tag;
+        while (m_Worker.recv(tag, out)) {
+            if (tag == 'N') {
+                int64_t k;
+                memcpy(&k, out.data(), 8);
+                sendFrame(k, r, t0, step);
+            } else if (tag == want) {
+                return true;
+            } else if (tag == 'E') {
+                err.assign(out.begin(), out.end());
+                return false;
+            }
+        }
+        err = "VapourSynth worker exited (see ~/.cache/rlp-vsofx.log)";
+        m_Worker.stop();
+        return false;
+    };
+    if (cfg != m_Config) {
+        m_Config.clear();
+        if (!m_Worker.send('C', cfg.data(), cfg.size()) || !pump('K')) return false;
+        m_Config = cfg;
+    }
+    return m_Worker.send('R', &n, 8) && pump('O');
+}
+
+void VSEffect::render(const OFX::RenderArguments& args)
+{
+    try {
+        doRender(args);
+    } catch (const std::exception& e) {
+        logf("render t=%g failed: %s", args.time, e.what());
+        throw;
+    } catch (...) {
+        logf("render t=%g failed: unknown exception", args.time);
+        throw;
+    }
+}
+
+void VSEffect::doRender(const OFX::RenderArguments& args)
+{
+    const bool trace = access((logPath() + ".trace").c_str(), F_OK) == 0;
+    m_ClipRate = args.fieldToRender == OFX::eFieldNone;
+    std::unique_ptr<OFX::Image> dst(m_Dst->fetchImage(args.time));
+    if (trace)
+        logf("render t=%g host=%s scale=%g,%g depth=%d comps=%d field=%d", args.time, OFX::getImageEffectHostDescription()->hostName.c_str(), args.renderScale.x,
+             args.renderScale.y, dst ? int(dst->getPixelDepth()) : -1, dst ? int(dst->getPixelComponents()) : -1,
+             int(args.fieldToRender));
+    if (!dst || dst->getPixelDepth() != OFX::eBitDepthFloat || dst->getPixelComponents() != OFX::ePixelComponentRGBA) {
+        logf("render: unsupported output image, passing through");
+        OFX::throwSuiteStatusException(kOfxStatErrUnsupported);
+    }
+    const OfxRectI db = dst->getBounds();
+    const int W = db.x2 - db.x1, H = db.y2 - db.y1;
+
+    int srcsize;
+    m_SrcSize->getValueAtTime(args.time, srcsize);
+    std::unique_ptr<OFX::Image> cur(m_Src->fetchImage(args.time));
+    const Rect r = sourceRect(cur.get(), W, H, srcsize);
+    cur.reset();
+    if (trace) logf("  rect %d,%d %dx%d of %dx%d", r.x, r.y, r.w, r.h, W, H);
+
+    int step = 1;
+    const std::string mode = config(args.time, step);
+    // Fusion leaves some clip properties out; fall back to the effect's own.
+    OfxRangeD range;
+    try {
+        range = m_Src->getFrameRange();
+    } catch (...) {
+        range = { 0.0, std::max(1.0, getEffectDuration()) - 1.0 };
+    }
+    double clipFps;
+    try {
+        clipFps = m_Src->getFrameRate();
+    } catch (...) {
+        try {
+            clipFps = getFrameRate();
+        } catch (...) {
+            clipFps = 25.0;
+        }
+    }
+    const double t0 = range.min;
+    const int64_t total = int64_t(range.max - range.min) + 1;
+    const int64_t frames = std::max<int64_t>(1, (total + step - 1) / step);
+    const int64_t n = int64_t(std::llround(args.time - t0));
+    const double fps = clipFps / step;
+
+    char common[400];
+    snprintf(common, sizeof common,
+             "\"src_w\":%d,\"src_h\":%d,\"out_w\":%d,\"out_h\":%d,\"rect_x\":%d,\"rect_y\":%d,"
+             "\"frames\":%lld,\"fps_num\":%d,\"fps_den\":1001,",
+             r.w, r.h, W, H, r.x, H - (r.y + r.h), (long long)frames, int(std::lround(fps * 1001)));
+    const std::string cfg = "{" + std::string(common) + mode + "}";
+
+    if (trace) logf("  range [%g,%g] fps %g cfg %s", range.min, range.max, fps, cfg.c_str());
+    std::vector<char> out;
+    std::string err;
+    bool ok = exchange(cfg, n, r, t0, step, out, err);
+    if (!ok && err.empty()) { // the worker died (crash, killed): one fresh try
+        m_Worker.stop();
+        m_Config.clear();
+        ok = exchange(cfg, n, r, t0, step, out, err);
+    }
+    const size_t plane = size_t(W) * H;
+    if (!ok && err.empty()) { // a send failed: the worker died under us
+        err = "lost the VapourSynth worker; it restarts on the next frame";
+        m_Worker.stop();
+        m_Config.clear();
+    }
+    if (ok && out.size() != 3 * plane * sizeof(float)) err = "VapourSynth returned a frame of the wrong size";
+    if (!err.empty()) out.clear(); // never read a partial buffer below
+    if (trace) logf("  exchange ok=%d bytes=%zu err=%s", ok, out.size(), err.c_str());
+    // Hosts that lack the message suite throw here; showing the error is
+    // best effort, the frame must still be written.
+    try {
+        if (!err.empty()) {
+            logf("error: %s", err.c_str());
+            setPersistentMessage(OFX::Message::eMessageError, "", err);
+        } else {
+            clearPersistentMessage();
+        }
+    } catch (...) {
+    }
+    const float* o = reinterpret_cast<const float*>(out.data());
+    for (int y = 0; y < H; ++y) {
+        float* d = static_cast<float*>(dst->getPixelAddress(db.x1, db.y1 + y));
+        const size_t row = size_t(H - 1 - y) * W;
+        for (int x = 0; x < W; ++x) {
+            for (int c = 0; c < 3; ++c) d[4 * x + c] = out.empty() ? 0.f : o[c * plane + row + x];
+            d[4 * x + 3] = 1.f;
+        }
+    }
+}
+
+// --------------------------------------------------------------- QTGMC
+
+class QTGMCEffect : public VSEffect
+{
+public:
+    explicit QTGMCEffect(OfxImageEffectHandle h) : VSEffect(h)
+    {
+        m_Rate = fetchChoiceParam("rate");
+        m_Preset = fetchChoiceParam("preset");
+        m_Field = fetchChoiceParam("fieldorder");
+    }
+
+protected:
+    std::string config(double t, int& step) override
+    {
+        int rate, preset, field;
+        m_Rate->getValueAtTime(t, rate);
+        m_Preset->getValueAtTime(t, preset);
+        m_Field->getValueAtTime(t, field);
+        bool tff = field != 2;
+        if (field == 0) { // Auto: what the host reports for the clip; TFF if it does not say
+            try {
+                tff = m_Src->getFieldOrder() != OFX::eFieldLower;
+            } catch (...) { // Fusion has no field order property
+                tff = true;
+            }
+        }
+        // Fusion evaluates the comp once per clip frame, so it can only take
+        // same-rate output.
+        if (m_ClipRate) rate = 1;
+        // Double rate needs a timeline at twice the clip's rate; Resolve then
+        // shows each source frame twice, so source frame k sits at t0 + 2k.
+        step = rate == 0 ? 2 : 1;
+        char b[160];
+        snprintf(b, sizeof b, "\"mode\":\"qtgmc\",\"rate\":\"%s\",\"preset\":%d,\"tff\":%s",
+                 rate == 0 ? "double" : "single", preset, tff ? "true" : "false");
+        return b;
+    }
+
+private:
+    OFX::ChoiceParam* m_Rate;
+    OFX::ChoiceParam* m_Preset;
+    OFX::ChoiceParam* m_Field;
+};
+
+class QTGMCFactory : public OFX::PluginFactoryHelper<QTGMCFactory>
+{
+public:
+    QTGMCFactory() : OFX::PluginFactoryHelper<QTGMCFactory>(kIdPrefix "qtgmc", 1, 0) {}
+
+    void describe(OFX::ImageEffectDescriptor& d) override
+    {
+        describeCommon(d, "QTGMC Deinterlace", kGrouping, "QTGMC deinterlacing via VapourSynth");
+    }
+
+    void describeInContext(OFX::ImageEffectDescriptor& d, OFX::ContextEnum) override
+    {
+        OFX::PageParamDescriptor* page = describeClips(d);
+        addChoice(d, page, "rate", "Output rate",
+                  "Double rate (50p from 50i) needs a timeline at twice the clip's frame rate",
+                  { "Double rate", "Same rate" }, 0);
+        addChoice(d, page, "preset", "Preset", "QTGMC preset: slower is better",
+                  std::vector<const char*>(std::begin(kPresets), std::end(kPresets)), 2);
+        addChoice(d, page, "fieldorder", "Field dominance",
+                  "Automatic uses the field order Resolve reports for the clip (Clip Attributes)",
+                  { "Automatic", "Top field first", "Bottom field first" }, 0);
+        addCommon(d, page);
+    }
+
+    OFX::ImageEffect* createInstance(OfxImageEffectHandle h, OFX::ContextEnum) override { return new QTGMCEffect(h); }
+};
+
+// --------------------------------------------------------------- NNEDI3
+
+class NNEDI3Effect : public VSEffect
+{
+public:
+    explicit NNEDI3Effect(OfxImageEffectHandle h) : VSEffect(h)
+    {
+        m_Factor = fetchChoiceParam("factor");
+        m_Aspect = fetchChoiceParam("aspect");
+        m_Quality = fetchChoiceParam("quality");
+    }
+
+protected:
+    std::string config(double t, int&) override
+    {
+        static const char* const aspects[] = { "square", "4:3", "16:9" };
+        static const char* const factors[] = { "1.5", "2", "3", "4" };
+        int factor, aspect, quality;
+        m_Factor->getValueAtTime(t, factor);
+        m_Aspect->getValueAtTime(t, aspect);
+        m_Quality->getValueAtTime(t, quality);
+        char b[160];
+        snprintf(b, sizeof b, "\"mode\":\"nnedi3\",\"factor\":%s,\"aspect\":\"%s\",\"quality\":%d",
+                 factors[factor], aspects[aspect], quality);
+        return b;
+    }
+
+private:
+    OFX::ChoiceParam* m_Factor;
+    OFX::ChoiceParam* m_Aspect;
+    OFX::ChoiceParam* m_Quality;
+};
+
+class NNEDI3Factory : public OFX::PluginFactoryHelper<NNEDI3Factory>
+{
+public:
+    NNEDI3Factory() : OFX::PluginFactoryHelper<NNEDI3Factory>(kIdPrefix "nnedi3", 1, 0) {}
+
+    void describe(OFX::ImageEffectDescriptor& d) override
+    {
+        describeCommon(d, "NNEDI3 Upscale", kGrouping, "NNEDI3 upscaling up to 4x via VapourSynth");
+    }
+
+    void describeInContext(OFX::ImageEffectDescriptor& d, OFX::ContextEnum) override
+    {
+        OFX::PageParamDescriptor* page = describeClips(d);
+        addChoice(d, page, "factor", "Scale",
+                  "Enlarge the source; if that does not fit the timeline it is shrunk to fit",
+                  { "1.5x", "2x", "3x", "4x" }, 1);
+        addChoice(d, page, "aspect", "Display aspect",
+                  "Square keeps the pixel grid; 4:3 / 16:9 resize the width for SD sources",
+                  { "Square pixels", "4:3", "16:9" }, 0);
+        addChoice(d, page, "quality", "Quality", "Higher is sharper and slower",
+                  { "Fast", "Normal", "High", "Maximum" }, 2);
+        addCommon(d, page);
+    }
+
+    OFX::ImageEffect* createInstance(OfxImageEffectHandle h, OFX::ContextEnum) override { return new NNEDI3Effect(h); }
+};
+
+// --------------------------------------------------------------- catalog filters
+
+class FilterEffect : public VSEffect
+{
+public:
+    FilterEffect(OfxImageEffectHandle h, const Entry& e) : VSEffect(h), m_Entry(e)
+    {
+        m_Format = fetchChoiceParam("format");
+        m_Touched = fetchStringParam("n__set");
+    }
+
+    // C plugins do not report their defaults, so an optional slider is passed
+    // only after the user has moved it; the set is saved with the effect.
+    void changedParam(const OFX::InstanceChangedArgs& args, const std::string& name) override
+    {
+        VSEffect::changedParam(args, name);
+        if (name.rfind("n_", 0) != 0 || name == "n__set" || args.reason != OFX::eChangeUserEdit) return;
+        std::string set;
+        m_Touched->getValue(set);
+        if (("," + set + ",").find("," + name + ",") == std::string::npos)
+            m_Touched->setValue(set.empty() ? name : set + "," + name);
+    }
+
+protected:
+    std::string config(double t, int&) override
+    {
+        int fmt;
+        m_Format->getValueAtTime(t, fmt);
+        std::string touched;
+        m_Touched->getValue(touched);
+        touched = "," + touched + ",";
+        std::string args;
+        for (const Arg& a : m_Entry.args) {
+            std::string v, type = a.type;
+            if (type[0] == 'o') { // optional slider: only once moved
+                const std::string pn = "n_" + a.name;
+                if (touched.find("," + pn + ",") == std::string::npos) continue;
+                type = type.substr(1);
+                if (type == "int") {
+                    int x;
+                    fetchIntParam(pn)->getValueAtTime(t, x);
+                    v = std::to_string(x);
+                } else {
+                    double x;
+                    fetchDoubleParam(pn)->getValueAtTime(t, x);
+                    char b[40];
+                    snprintf(b, sizeof b, "%.17g", x);
+                    v = b;
+                }
+                if (!args.empty()) args += ',';
+                args += jsonStr(a.name) + ":[" + jsonStr(type) + "," + v + "]";
+                continue;
+            }
+            const std::string pn = "a_" + a.name;
+            if (a.type == "int") {
+                int x;
+                fetchIntParam(pn)->getValueAtTime(t, x);
+                v = std::to_string(x);
+            } else if (a.type == "float") {
+                double x;
+                fetchDoubleParam(pn)->getValueAtTime(t, x);
+                char b[40];
+                snprintf(b, sizeof b, "%.17g", x);
+                v = b;
+            } else if (a.type == "bool") {
+                bool x;
+                fetchBooleanParam(pn)->getValueAtTime(t, x);
+                v = x ? "true" : "false";
+            } else {
+                std::string x;
+                fetchStringParam(pn)->getValueAtTime(t, x);
+                v = jsonStr(x);
+            }
+            if (!args.empty()) args += ',';
+            args += jsonStr(a.name) + ":[" + jsonStr(a.type) + "," + v + "]";
+        }
+        return "\"mode\":\"filter\",\"filter\":" + jsonStr(m_Entry.id) + ",\"format\":\"" + kFormats[fmt] +
+               "\",\"args\":{" + args + "}";
+    }
+
+private:
+    const Entry& m_Entry;
+    OFX::ChoiceParam* m_Format;
+    OFX::StringParam* m_Touched;
+};
+
+void describeFilter(OFX::ImageEffectDescriptor& d, const Entry& e)
+{
+    OFX::PageParamDescriptor* page = describeClips(d);
+    for (const Arg& a : e.args) {
+        const std::string pn = "a_" + a.name;
+        const std::string hint = a.type == "expr"
+                                     ? std::string(a.required ? "Required. " : "") +
+                                           "Python value (number, list, 'text'); empty uses the filter's default"
+                                     : "";
+        OFX::ParamDescriptor* p;
+        if (a.type == "oint" || a.type == "ofloat") { // "n_": a new name, as the type changed from text
+            const std::string nn = "n_" + a.name;
+            const char* h = "The filter's own default until you move it";
+            if (a.type == "oint") {
+                OFX::IntParamDescriptor* q = d.defineIntParam(nn);
+                q->setDefault(0);
+                q->setRange(INT_MIN, INT_MAX);
+                q->setDisplayRange(0, 100);
+                p = q;
+            } else {
+                OFX::DoubleParamDescriptor* q = d.defineDoubleParam(nn);
+                q->setDefault(0);
+                q->setRange(-1e9, 1e9);
+                q->setDisplayRange(0, 10);
+                p = q;
+            }
+            p->setLabels(a.name, a.name, a.name);
+            p->setHint(h);
+            page->addChild(*p);
+            continue;
+        }
+        if (a.type == "int") {
+            OFX::IntParamDescriptor* q = d.defineIntParam(pn);
+            const int def = atoi(a.def.c_str());
+            q->setDefault(def);
+            q->setRange(INT_MIN, INT_MAX);
+            q->setDisplayRange(std::min(0, def * 2), std::max(10, def * 4));
+            p = q;
+        } else if (a.type == "float") {
+            OFX::DoubleParamDescriptor* q = d.defineDoubleParam(pn);
+            const double def = atof(a.def.c_str());
+            q->setDefault(def);
+            q->setRange(-1e9, 1e9);
+            q->setDisplayRange(std::min(0.0, def * 2), std::max(1.0, def * 4));
+            p = q;
+        } else if (a.type == "bool") {
+            OFX::BooleanParamDescriptor* q = d.defineBooleanParam(pn);
+            q->setDefault(a.def == "1");
+            p = q;
+        } else {
+            OFX::StringParamDescriptor* q = d.defineStringParam(pn);
+            q->setDefault(a.def);
+            q->setStringType(OFX::eStringTypeSingleLine);
+            p = q;
+        }
+        p->setLabels(a.name, a.name, a.name);
+        p->setHint(hint);
+        page->addChild(*p);
+    }
+    OFX::StringParamDescriptor* touched = d.defineStringParam("n__set");
+    touched->setIsSecret(true);
+    touched->setDefault("");
+    page->addChild(*touched);
+    addChoice(d, page, "format", "Process as",
+              "Pixel format handed to the filter; if it refuses, float and 8-bit are tried next",
+              std::vector<const char*>(std::begin(kFormats), std::end(kFormats)), 0);
+    addCommon(d, page);
+}
+
+// One factory class per catalog slot: the OFX support library gives each
+// factory class its own entry point, so hundreds of effects need hundreds of
+// classes.
+constexpr size_t kMaxFilters = 1024;
+
+template <size_t I>
+class FilterFactory : public OFX::PluginFactoryHelper<FilterFactory<I>>
+{
+public:
+    FilterFactory() : OFX::PluginFactoryHelper<FilterFactory<I>>(kIdPrefix "vs." + g_Catalog[I].id, 1, 0) {}
+
+    void describe(OFX::ImageEffectDescriptor& d) override
+    {
+        const Entry& e = g_Catalog[I];
+        describeCommon(d, e.label, e.group, e.hint);
+    }
+
+    void describeInContext(OFX::ImageEffectDescriptor& d, OFX::ContextEnum) override
+    {
+        describeFilter(d, g_Catalog[I]);
+    }
+
+    OFX::ImageEffect* createInstance(OfxImageEffectHandle h, OFX::ContextEnum) override
+    {
+        return new FilterEffect(h, g_Catalog[I]);
+    }
+};
+
+template <size_t... Is>
+void addFilterFactories(OFX::PluginFactoryArray& ids, std::index_sequence<Is...>)
+{
+    ((Is < g_Catalog.size() ? ids.push_back(new FilterFactory<Is>()) : void()), ...);
+}
+
+void OFX::Plugin::getPluginIDs(PluginFactoryArray& ids)
+{
+    static QTGMCFactory qtgmc;
+    static NNEDI3Factory nnedi3;
+    ids.push_back(&qtgmc);
+    ids.push_back(&nnedi3);
+    static bool loaded = false;
+    static PluginFactoryArray filters;
+    if (!loaded) {
+        loaded = true;
+        loadCatalog();
+        if (g_Catalog.size() > kMaxFilters) {
+            logf("catalog: only the first %zu of %zu filters are offered", kMaxFilters, g_Catalog.size());
+            g_Catalog.resize(kMaxFilters);
+        }
+        addFilterFactories(filters, std::make_index_sequence<kMaxFilters>());
+    }
+    ids.insert(ids.end(), filters.begin(), filters.end());
+}

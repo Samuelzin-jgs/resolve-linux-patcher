@@ -30,7 +30,7 @@ FFMPEG_LIBS="libavcodec.so.60.3.100 libavformat.so.60.3.100 libavutil.so.58.2.10
 TRAMPOLINE_SYMS="redirect build5 aac_esds_fix mkv_undrop mkv_asc"
 # ...and the second trampoline (src/trampoline/opusadd.c): Opus in Matroska,
 # AC-3 in Matroska and in MP4/MOV, Matroska CodecDelay.
-OPUS_TRAMPOLINE_SYMS="mkv_opus_parse mkv_opus_info mkv_opus_cookie mkv_opus_ctor mkv_opus_index mkv_opus_name mkv_opus_delay mkv_opus_frames mkv_ac3_format qt_ac3_track qt_mpa_fourcc mkv_mpa_undrop mkv_mpeg2_video"
+OPUS_TRAMPOLINE_SYMS="mkv_opus_parse mkv_opus_info mkv_opus_cookie mkv_opus_ctor mkv_opus_index mkv_opus_name mkv_opus_delay mkv_opus_frames mkv_ac3_format qt_ac3_track qt_mpa_fourcc mkv_mpa_undrop mkv_mpeg2_video mkv_mpeg2_regtype mkv_mpeg2_regtype_sp"
 
 # Static dependencies of the WebM export plugin (src/vp9plugin).
 LIBVPX_VERSION=1.15.2

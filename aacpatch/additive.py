@@ -375,12 +375,17 @@ def resolve_dvd(buf, em):
     if ret is None or insn_at(ret).op_str != "rsp, 8":
         raise LookupError(f"dvd_vkey: no `add rsp,8` epilogue after {site:#x}")
 
-    # The 'mpg2' decoder key MP4/MOV MPEG-2 maps to (a NUL-delimited string).
-    k = buf.find(b"\0mpg2\0")
+    # The 'm2v1' key the codec registry files "MPEG2 Video" under (what
+    # MPEG-2 in MOV uses); a NUL-delimited string.
+    k = buf.find(b"\0m2v1\0")
     if k < 0:
-        raise LookupError("dvd: no 'mpg2' decoder key string")
+        raise LookupError("dvd: no 'm2v1' decoder key string")
     return {"mpa_site": jne.address, "mpa_arm": arm.address,
-            "vkey_site": site, "vkey_ret": ret, "mpg2_key": va(k + 1)}
+            "vkey_site": site, "vkey_ret": ret, "m2v1_key": va(k + 1),
+            # the instruction after `mov esi, <type>` at each registry lookup
+            "reg_fmt": va(sig["dvd_reg_fmt"] + 11),
+            "reg_info": va(sig["dvd_reg_info"] + 8),
+            "reg_dec": va(sig["dvd_reg_dec"] + 5)}
 
 
 def dvd_patch_args(d):
@@ -388,8 +393,14 @@ def dvd_patch_args(d):
     return ["-M", f"addr={d['mpa_site']:#x}",
             "-P", f"before if mkv_mpa_undrop(r12,{d['mpa_arm']:#x})@{b} goto",
             "-M", f"addr={d['vkey_site']:#x}",
-            "-P", (f"before if mkv_mpeg2_video(rsi,&rax,{d['mpg2_key']:#x},"
-                   f"{d['vkey_ret']:#x})@{b} goto")]
+            "-P", (f"before if mkv_mpeg2_video(rsi,&rax,{d['m2v1_key']:#x},"
+                   f"{d['vkey_ret']:#x})@{b} goto"),
+            "-M", f"addr={d['reg_fmt']:#x}",
+            "-P", f"before mkv_mpeg2_regtype_sp(rsp,&rsi,{d['m2v1_key']:#x})@{b}",
+            "-M", f"addr={d['reg_info']:#x}",
+            "-P", f"before mkv_mpeg2_regtype(r12,&rsi,{d['m2v1_key']:#x})@{b}",
+            "-M", f"addr={d['reg_dec']:#x}",
+            "-P", f"before mkv_mpeg2_regtype(r12,&rsi,{d['m2v1_key']:#x})@{b}"]
 
 
 def opus_patch_args(o):
