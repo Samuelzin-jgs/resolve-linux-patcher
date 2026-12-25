@@ -280,6 +280,12 @@ def build(cfg):
     clip = core.std.ModifyFrame(blank, blank, pull)
     if cfg['mode'] == 'filter':
         return build_generic(cfg, clip)
+    if cfg['mode'] == 'ycdelay':
+        # Move the chroma against the luma; float YUV so subpixel shifts don't clip.
+        y, u, v = core.std.SplitPlanes(core.resize.Point(clip, format=vs.YUV444PS, matrix_s='709'))
+        u, v = (core.resize.Spline36(c, src_left=-cfg['dx'], src_top=-cfg['dy']) for c in (u, v))
+        clip = core.std.ShufflePlanes([y, u, v], [0, 0, 0], vs.YUV)
+        return place(core.resize.Point(clip, format=vs.RGBS, matrix_in_s='709'), cfg)
     clip = core.resize.Point(clip, format=vs.YUV444P16, matrix_s='709', range_s='limited')
 
     if cfg['mode'] == 'qtgmc':

@@ -22,6 +22,7 @@
 #include <memory>
 #include <sstream>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -764,6 +765,64 @@ public:
     OFX::ImageEffect* createInstance(OfxImageEffectHandle h, OFX::ContextEnum) override { return new NNEDI3Effect(h); }
 };
 
+// --------------------------------------------------------------- Y/C delay
+
+class YCDelayEffect : public VSEffect
+{
+public:
+    explicit YCDelayEffect(OfxImageEffectHandle h) : VSEffect(h)
+    {
+        m_Dx = fetchDoubleParam("dx");
+        m_Dy = fetchDoubleParam("dy");
+    }
+
+protected:
+    std::string config(double t, int&) override
+    {
+        double dx, dy;
+        m_Dx->getValueAtTime(t, dx);
+        m_Dy->getValueAtTime(t, dy);
+        char b[96];
+        snprintf(b, sizeof b, "\"mode\":\"ycdelay\",\"dx\":%.4f,\"dy\":%.4f", dx, dy);
+        return b;
+    }
+
+private:
+    OFX::DoubleParam* m_Dx;
+    OFX::DoubleParam* m_Dy;
+};
+
+class YCDelayFactory : public OFX::PluginFactoryHelper<YCDelayFactory>
+{
+public:
+    YCDelayFactory() : OFX::PluginFactoryHelper<YCDelayFactory>(kIdPrefix "ycdelay", 1, 0) {}
+
+    void describe(OFX::ImageEffectDescriptor& d) override
+    {
+        describeCommon(d, "Y/C Delay", kGrouping, "Shift the chroma against the luma (tape Y/C delay)");
+    }
+
+    void describeInContext(OFX::ImageEffectDescriptor& d, OFX::ContextEnum) override
+    {
+        OFX::PageParamDescriptor* page = describeClips(d);
+        for (auto [name, label, hint] : { std::tuple{ "dx", "Horizontal (px)", "Positive moves the colour right" },
+                                          std::tuple{ "dy", "Vertical (px)", "Positive moves the colour down" } }) {
+            OFX::DoubleParamDescriptor* q = d.defineDoubleParam(name);
+            q->setLabels(label, label, label);
+            q->setHint(hint);
+            q->setDefault(0);
+            q->setRange(-50, 50);
+            q->setDisplayRange(-10, 10);
+            q->setIncrement(0.25);
+            q->setDigits(2);
+            page->addChild(*q);
+        }
+        addCommon(d, page);
+    }
+
+    OFX::ImageEffect* createInstance(OfxImageEffectHandle h, OFX::ContextEnum) override { return new YCDelayEffect(h); }
+};
+
 // --------------------------------------------------------------- catalog filters
 
 class FilterEffect : public VSEffect
@@ -959,6 +1018,8 @@ void OFX::Plugin::getPluginIDs(PluginFactoryArray& ids)
     static NNEDI3Factory nnedi3;
     ids.push_back(&qtgmc);
     ids.push_back(&nnedi3);
+    static YCDelayFactory ycdelay;
+    ids.push_back(&ycdelay);
     static bool loaded = false;
     static PluginFactoryArray filters;
     if (!loaded) {
