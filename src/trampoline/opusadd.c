@@ -477,3 +477,18 @@ void deint_checkbox_show(long *rax)
 {
     *rax = (*rax & ~0xffL) | 1;
 }
+
+/* Dialog open: al is the project-wide "Resolve deinterlaces" mode, stored as the
+ * flag that skips loading the clip's value into the checkbox; with it set, OK
+ * only writes a toggled box. Clear it: the box loads, and visibility (!al) is 1. */
+void deint_checkbox_load(long *rax)
+{
+    *rax &= ~0xffL;
+}
+
+/* Clip's effective Enable Deinterlacing: in this mode Resolve returns "field
+ * type is interlaced" and ignores the clip's flag. al = 0 -> use the flag. */
+void deint_use_clip_flag(long *rax)
+{
+    *rax &= ~0xffL;
+}

@@ -386,9 +386,14 @@ def resolve_dvd(buf, em):
             "reg_fmt": va(sig["dvd_reg_fmt"] + 11),
             "reg_info": va(sig["dvd_reg_info"] + 8),
             "reg_dec": va(sig["dvd_reg_dec"] + 5),
-            # the `cmp dword [rbx+0x158],2` after `xor al,1` at each caller
-            "deint_show1": va(sig["dvd_deint_show1"] + 16),
-            "deint_show2": va(sig["dvd_deint_show2"] + 12)}
+            # dialog open: the `mov [rsp+0x56],al` that stores the mode flag
+            "deint_show1": va(sig["dvd_deint_show1"] + 8),
+            # selection refresh: the `cmp dword [rbx+0x158],2` after `xor al,1`
+            "deint_show2": va(sig["dvd_deint_show2"] + 12),
+            # the `test al,al` after isChecked(modified box) on OK
+            "deint_apply": va(sig["dvd_deint_apply"] + 16),
+            # the `test al,al` after the mode check in the effective getter
+            "deint_eff": va(sig["dvd_deint_effective"] + 10)}
 
 
 def dvd_patch_args(d):
@@ -405,9 +410,13 @@ def dvd_patch_args(d):
             "-M", f"addr={d['reg_dec']:#x}",
             "-P", f"before mkv_mpeg2_regtype(r12,&rsi,{d['m2v1_key']:#x})@{b}",
             "-M", f"addr={d['deint_show1']:#x}",
-            "-P", f"before deint_checkbox_show(&rax)@{b}",
+            "-P", f"before deint_checkbox_load(&rax)@{b}",
             "-M", f"addr={d['deint_show2']:#x}",
-            "-P", f"before deint_checkbox_show(&rax)@{b}"]
+            "-P", f"before deint_checkbox_show(&rax)@{b}",
+            "-M", f"addr={d['deint_apply']:#x}",
+            "-P", f"before deint_checkbox_show(&rax)@{b}",
+            "-M", f"addr={d['deint_eff']:#x}",
+            "-P", f"before deint_use_clip_flag(&rax)@{b}"]
 
 
 def opus_patch_args(o):

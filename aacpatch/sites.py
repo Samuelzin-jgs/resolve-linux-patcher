@@ -424,7 +424,9 @@ DVD_SIGNATURES = [
     # says so (setup+0x4798 == 2, the getter's result xor 1 is the checkbox's
     # visible flag). Both callers of the video-controls show/hide function:
     #   mov rdi,rax ; call getter ; [mov [rsp+0x56],al] ; xor al,1 ;
-    #   xor esi,esi ; cmp dword [rbx+0x158],2     <- hook here, force al = 1
+    #   xor esi,esi ; cmp dword [rbx+0x158],2     <- refresh: force al = 1
+    # On dialog open the mov stores the flag that skips loading the clip's value:
+    # hook the mov instead and clear al (then visible = !al = 1).
     # The render still honours the clip's Off (GsTask::CalculateDeinterlaceParams).
     Signature(
         name="dvd_deint_show1",
@@ -437,5 +439,21 @@ DVD_SIGNATURES = [
         pattern="48 89 c7 e8 ?? ?? ?? ?? 34 01 31 f6 83 bb 58 01 00 00 02",
         kind="ref",
         desc="Clip Attributes: Enable Deinterlacing visibility (refresh)",
+    ),
+    # OK writes Enable Deinterlacing only if the hidden "modified" box is checked,
+    # which this mode never does: isChecked(ui+0x318) ; test al,al <- force al = 1
+    Signature(
+        name="dvd_deint_apply",
+        pattern="49 8b 46 30 48 8b b8 18 03 00 00 e8 ?? ?? ?? ?? 84 c0 74 ?? 41 80 7e 41 00",
+        kind="ref",
+        desc="Clip Attributes: always write Enable Deinterlacing on OK",
+    ),
+    # The clip's effective deinterlace getter: mode check ; test al,al <- force al = 0
+    # so it returns the clip's own flag ([media+0x6fc]) instead of "is interlaced".
+    Signature(
+        name="dvd_deint_effective",
+        pattern="89 c5 48 89 df e8 ?? ?? ?? ?? 84 c0 74 0d 80 bb 10 07 00 00 00",
+        kind="ref",
+        desc="Clip: Enable Deinterlacing follows the clip's flag",
     ),
 ]
