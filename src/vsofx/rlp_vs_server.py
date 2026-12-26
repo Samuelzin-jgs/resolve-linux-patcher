@@ -240,12 +240,14 @@ def native_lines(cfg, sw, sh):
     return 576 if round(fps) in (25, 50) else 480
 
 
-def to_native(clip, sw, sh, nh):
-    """Undo Resolve's enlargement: across with Spline36, down by point sampling,
-    which keeps ~95% of the field structure (the other line of each pair is the
-    other field; a filter that averages lines would mix them)."""
-    nw = max(2, round(sw * nh / sh) & ~1)
-    return core.resize.Point(core.resize.Spline36(clip, nw, sh), nw, nh)
+def input_lines(cfg):
+    """Rows the plugin sends: the native ones only when Resolve enlarged the
+    picture. Down by point sampling keeps ~95% of the field structure (the other
+    line of each pair is the other field; averaging lines would mix them), and
+    picking those rows in the plugin saves moving the whole enlarged frame."""
+    if cfg['mode'] not in ('qtgmc', 'nnedi3'):
+        return 0
+    return native_lines(cfg, cfg['src_w'], cfg['src_h'])
 
 
 def to_format(clip, name):
@@ -283,9 +285,10 @@ def build_generic(cfg, clip):
     return place(clip, cfg)
 
 
-def build(cfg):
+def build(cfg, nh):
     sw, sh = cfg['src_w'], cfg['src_h']
-    blank = core.std.BlankClip(format=vs.RGBS, width=sw, height=sh, length=cfg['frames'],
+    ih = nh or sh  # rows that arrive: the plugin keeps only the native ones
+    blank = core.std.BlankClip(format=vs.RGBS, width=sw, height=ih, length=cfg['frames'],
                                fpsnum=cfg['fps_num'], fpsden=cfg['fps_den'])
 
     def pull(n, f):
@@ -293,8 +296,8 @@ def build(cfg):
             send(b'N', struct.pack('<q', n))
             tag, data = recv()
         fout = f.copy()
-        if tag == b'F' and len(data) == 3 * sw * sh * 4:
-            planes = np.frombuffer(data, np.float32).reshape(3, sh, sw)
+        if tag == b'F' and len(data) == 3 * sw * ih * 4:
+            planes = np.frombuffer(data, np.float32).reshape(3, ih, sw)
             if DEBUG:
                 np.save(os.path.join(DEBUG, f'in{n:05d}.npy'), planes)
             for p in range(3):
@@ -310,9 +313,8 @@ def build(cfg):
         u, v = (core.resize.Spline36(c, src_left=-cfg['dx'], src_top=-cfg['dy']) for c in (u, v))
         clip = core.std.ShufflePlanes([y, u, v], [0, 0, 0], vs.YUV)
         return place(core.resize.Point(clip, format=vs.RGBS, matrix_in_s='709'), cfg)
-    nh = native_lines(cfg, sw, sh)
-    if nh:
-        clip = to_native(clip, sw, sh, nh)
+    if nh:  # across with Spline36 to the native width
+        clip = core.resize.Spline36(clip, max(2, round(sw * nh / sh) & ~1), nh)
     clip = core.resize.Point(clip, format=vs.YUV444P16, matrix_s='709', range_s='limited')
 
     if cfg['mode'] == 'qtgmc':
@@ -321,7 +323,12 @@ def build(cfg):
         clip = qtgmc.QTGMC(clip, Preset=PRESETS[cfg['preset']], TFF=cfg['tff'],
                            FPSDivisor=2 if cfg['rate'] == 'single' else 1)
         clip = core.std.SetFieldBased(clip, 0)
-        if nh:  # back to the size the picture has on the timeline
+        f = cfg.get('nnfactor', 0)
+        if cfg.get('nnedi3') and f:  # the source's own size times 2 or 4; place() centres it
+            clip = rpow2(clip, f, clip.width * f, clip.height * f, cfg['quality'])
+        elif cfg.get('nnedi3') and nh:  # back to the timeline size, enlarged by NNEDI3
+            clip = rpow2(clip, 2 if sh <= 2 * nh else 4, sw, sh, cfg['quality'])
+        elif nh:  # back to the size the picture has on the timeline
             clip = core.resize.Spline36(clip, sw, sh)
     elif cfg['mode'] == 'nnedi3' and nh:  # already enlarged by Resolve: redo it with NNEDI3
         clip = rpow2(clip, 2 if sh <= 2 * nh else 4, sw, sh, cfg['quality'])
@@ -357,7 +364,9 @@ def main():
                 cfg = json.loads(data)
                 # Half the budget for the cache, half for the frames being worked on.
                 core.max_cache_size = max(256, cfg.get('mem_gb', 4) * 512)
-                node = build(cfg)
+                nh = input_lines(cfg)
+                send(b'L', struct.pack('<q', nh))  # before build: it already pulls frames
+                node = build(cfg, nh)
                 send(b'K')
             elif tag == b'R':
                 if node is None:

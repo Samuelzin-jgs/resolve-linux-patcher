@@ -1,3 +1,4 @@
+#include <chrono>
 // OpenFX effects for DaVinci Resolve that run VapourSynth filters: QTGMC,
 // NNEDI3 and one effect per filter of the catalog (Hybrid's plugins and
 // scripts).  The filtering runs in rlp_vs_server.py, one process per effect
@@ -474,6 +475,9 @@ private:
     void sendFrame(int64_t k, const Rect& r, double t0, int step);
 
     OFX::ChoiceParam* m_SrcSize;
+    int64_t m_Rows = 0; // rows per frame the worker asked for (its last 'L')
+    double m_FetchMs = 0; // trace timing of host frame fetches per render
+    int m_Fetches = 0;
     Worker m_Worker;
     std::string m_Config;
 };
@@ -512,17 +516,24 @@ VSEffect::Rect VSEffect::sourceRect(OFX::Image* src, int W, int H, int mode)
 
 void VSEffect::sendFrame(int64_t k, const Rect& r, double t0, int step)
 {
+    const auto f0 = std::chrono::steady_clock::now();
     std::unique_ptr<OFX::Image> img(m_Src->fetchImage(t0 + double(k) * step));
+    m_FetchMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - f0).count();
+    ++m_Fetches;
     if (!img) {
         m_Worker.send('F', nullptr, 0);
         return;
     }
     const OfxRectI b = img->getBounds();
-    const size_t plane = size_t(r.w) * r.h;
+    // Only the native rows when Resolve enlarged the picture: point sampling at
+    // each output row's centre, computed like zimg's Point so the same rows come out.
+    const int rows = m_Rows > 0 && m_Rows < r.h ? int(m_Rows) : r.h;
+    const size_t plane = size_t(r.w) * rows;
     std::vector<float> buf(3 * plane);
-    for (int row = 0; row < r.h; ++row) {
+    for (int row = 0; row < rows; ++row) {
+        const int srow = rows == r.h ? row : int(std::floor((row + 0.5) / (double(rows) / r.h)));
         // Worker rows run top-down, OFX rows bottom-up.
-        const float* p = static_cast<const float*>(img->getPixelAddress(b.x1 + r.x, b.y1 + r.y + r.h - 1 - row));
+        const float* p = static_cast<const float*>(img->getPixelAddress(b.x1 + r.x, b.y1 + r.y + r.h - 1 - srow));
         if (!p) continue;
         for (int x = 0; x < r.w; ++x)
             for (int c = 0; c < 3; ++c) buf[c * plane + size_t(row) * r.w + x] = p[4 * x + c];
@@ -548,6 +559,8 @@ bool VSEffect::exchange(const std::string& cfg, int64_t n, const Rect& r, double
                 int64_t k;
                 memcpy(&k, out.data(), 8);
                 sendFrame(k, r, t0, step);
+            } else if (tag == 'L') { // native rows the worker wants, 0 for all
+                memcpy(&m_Rows, out.data(), 8);
             } else if (tag == want) {
                 return true;
             } else if (tag == 'E') {
@@ -651,7 +664,13 @@ void VSEffect::doRender(const OFX::RenderArguments& args)
     if (trace) logf("  range [%g,%g] fps %g cfg %s", range.min, range.max, fps, cfg.c_str());
     std::vector<char> out;
     std::string err;
+    const auto x0 = std::chrono::steady_clock::now();
+    m_FetchMs = 0;
+    m_Fetches = 0;
     bool ok = exchange(cfg, n, r, t0, step, out, err);
+    if (trace)
+        logf("  timing: exchange %.0f ms, %d host fetches %.0f ms",
+             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - x0).count(), m_Fetches, m_FetchMs);
     if (!ok && err.empty()) { // the worker died (crash, killed): one fresh try
         m_Worker.stop();
         m_Config.clear();
@@ -699,12 +718,23 @@ public:
         m_Preset = fetchChoiceParam("preset");
         m_Field = fetchChoiceParam("fieldorder");
         m_Lines = fetchChoiceParam("lines");
+        m_NNEDI3 = fetchBooleanParam("nnedi3");
+        m_NNQuality = fetchChoiceParam("nnquality");
+        m_NNFactor = fetchChoiceParam("nnfactor");
+        showNNEDI3();
+    }
+
+    void changedParam(const OFX::InstanceChangedArgs& args, const std::string& name) override
+    {
+        VSEffect::changedParam(args, name);
+        if (name == "nnedi3") showNNEDI3();
     }
 
 protected:
     std::string config(double t, int& step) override
     {
-        int rate, preset, field;
+        int rate, preset, field, nnq, nnf;
+        bool nn;
         m_Rate->getValueAtTime(t, rate);
         m_Preset->getValueAtTime(t, preset);
         m_Field->getValueAtTime(t, field);
@@ -723,16 +753,33 @@ protected:
         // Double rate needs a timeline at twice the clip's rate; Resolve then
         // shows each source frame twice, so source frame k sits at t0 + 2k.
         step = rate == 0 ? 2 : 1;
-        char b[160];
+        char b[200];
         int lines;
         m_Lines->getValueAtTime(t, lines);
-        snprintf(b, sizeof b, "\"mode\":\"qtgmc\",\"rate\":\"%s\",\"preset\":%d,\"tff\":%s,\"lines\":%d",
-                 rate == 0 ? "double" : "single", preset, tff ? "true" : "false", kLines[lines]);
+        m_NNEDI3->getValueAtTime(t, nn);
+        m_NNQuality->getValueAtTime(t, nnq);
+        m_NNFactor->getValueAtTime(t, nnf);
+        snprintf(b, sizeof b,
+                 "\"mode\":\"qtgmc\",\"rate\":\"%s\",\"preset\":%d,\"tff\":%s,\"lines\":%d,"
+                 "\"nnedi3\":%s,\"quality\":%d,\"nnfactor\":%d",
+                 rate == 0 ? "double" : "single", preset, tff ? "true" : "false", kLines[lines],
+                 nn ? "true" : "false", nnq, nnf == 0 ? 0 : 1 << nnf);
         return b;
     }
 
 private:
+    // The NNEDI3 settings only apply with the box ticked.
+    void showNNEDI3()
+    {
+        const bool on = m_NNEDI3->getValue();
+        m_NNQuality->setEnabled(on);
+        m_NNFactor->setEnabled(on);
+    }
+
     OFX::ChoiceParam* m_Rate;
+    OFX::BooleanParam* m_NNEDI3;
+    OFX::ChoiceParam* m_NNQuality;
+    OFX::ChoiceParam* m_NNFactor;
     OFX::ChoiceParam* m_Lines;
     OFX::ChoiceParam* m_Preset;
     OFX::ChoiceParam* m_Field;
@@ -760,6 +807,19 @@ public:
         addChoice(d, page, "fieldorder", "Field dominance",
                   "Automatic uses the field order Resolve reports for the clip (Clip Attributes)",
                   { "Automatic", "Top field first", "Bottom field first" }, 0);
+        OFX::BooleanParamDescriptor* nn = d.defineBooleanParam("nnedi3");
+        nn->setLabels("Upscale with NNEDI3", "Upscale with NNEDI3", "Upscale with NNEDI3");
+        nn->setHint("Enlarge the deinterlaced picture to the timeline size with NNEDI3 instead of Spline36 "
+                    "(when Resolve has scaled the clip up)");
+        nn->setDefault(false);
+        nn->setAnimates(false);
+        page->addChild(*nn);
+        addChoice(d, page, "nnfactor", "NNEDI3 size",
+                  "Timeline resolution fills the timeline frame; 2x / 4x enlarge the source's own size "
+                  "and sit centred (shrunk to fit if larger)",
+                  { "Timeline resolution", "2x", "4x" }, 0);
+        addChoice(d, page, "nnquality", "NNEDI3 quality", "Higher is sharper and slower",
+                  { "Fast", "Normal", "High", "Maximum" }, 2);
         addLines(d, page);
         addCommon(d, page);
     }
