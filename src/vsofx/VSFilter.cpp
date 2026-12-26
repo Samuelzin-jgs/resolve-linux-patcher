@@ -27,6 +27,8 @@
 #include <utility>
 #include <vector>
 
+#include <dlfcn.h>
+
 #include "ofxsImageEffect.h"
 
 extern char** environ;
@@ -40,6 +42,90 @@ const char* const kPresets[] = { "Placebo", "Very Slow", "Slower", "Slow", "Medi
                                  "Faster", "Very Fast", "Super Fast", "Ultra Fast", "Draft" };
 const char* const kFormats[] = { "YUV444P16", "YUV420P16", "YUV444P8", "YUV420P8",
                                  "YUV444PS", "RGB48", "RGBS", "GRAY16" };
+
+// ---------------------------------------------------------------- CUDA
+// With CUDA render Resolve hands device memory: copy only what the worker
+// needs, instead of the host copying whole frames in and out. libcuda is
+// opened at run time, so the plugin needs no CUDA toolkit and still loads
+// (CPU only) without an NVIDIA driver.
+struct CuMemcpy2D { // CUDA_MEMCPY2D
+    size_t srcXInBytes, srcY;
+    int srcMemoryType;
+    const void* srcHost;
+    unsigned long long srcDevice;
+    void* srcArray;
+    size_t srcPitch;
+    size_t dstXInBytes, dstY;
+    int dstMemoryType;
+    void* dstHost;
+    unsigned long long dstDevice;
+    void* dstArray;
+    size_t dstPitch;
+    size_t WidthInBytes, Height;
+};
+static_assert(sizeof(CuMemcpy2D) == 128, "CUDA_MEMCPY2D layout");
+enum { kCuHost = 1, kCuDevice = 2 };
+
+struct Cuda {
+    int (*init)(unsigned) = nullptr;
+    int (*ctxGetCurrent)(void**) = nullptr;
+    int (*primaryRetain)(void**, int) = nullptr;
+    int (*ctxSetCurrent)(void*) = nullptr;
+    int (*memcpy2DAsync)(const CuMemcpy2D*, void*) = nullptr;
+    int (*streamSync)(void*) = nullptr;
+    bool ok = false;
+
+    Cuda()
+    {
+        void* h = dlopen("libcuda.so.1", RTLD_NOW | RTLD_LOCAL);
+        if (!h) return;
+        init = reinterpret_cast<int (*)(unsigned)>(dlsym(h, "cuInit"));
+        ctxGetCurrent = reinterpret_cast<int (*)(void**)>(dlsym(h, "cuCtxGetCurrent"));
+        primaryRetain = reinterpret_cast<int (*)(void**, int)>(dlsym(h, "cuDevicePrimaryCtxRetain"));
+        ctxSetCurrent = reinterpret_cast<int (*)(void*)>(dlsym(h, "cuCtxSetCurrent"));
+        memcpy2DAsync = reinterpret_cast<int (*)(const CuMemcpy2D*, void*)>(dlsym(h, "cuMemcpy2DAsync_v2"));
+        streamSync = reinterpret_cast<int (*)(void*)>(dlsym(h, "cuStreamSynchronize"));
+        ok = init && ctxGetCurrent && primaryRetain && ctxSetCurrent && memcpy2DAsync && streamSync && init(0) == 0;
+    }
+
+    // The host's context is normally current on its render thread; if not, device 0's primary one.
+    bool bind()
+    {
+        void* c = nullptr;
+        if (ctxGetCurrent(&c) == 0 && c) return true;
+        return primaryRetain(&c, 0) == 0 && ctxSetCurrent(c) == 0;
+    }
+
+    // Rows of bytes between host and device memory, queued on the stream.
+    bool copy(void* dst, size_t dpitch, bool dstDev, const void* src, size_t spitch, bool srcDev, size_t width,
+              size_t height, void* stream)
+    {
+        CuMemcpy2D m {};
+        m.srcMemoryType = srcDev ? kCuDevice : kCuHost;
+        if (srcDev)
+            m.srcDevice = reinterpret_cast<unsigned long long>(src);
+        else
+            m.srcHost = src;
+        m.srcPitch = spitch;
+        m.dstMemoryType = dstDev ? kCuDevice : kCuHost;
+        if (dstDev)
+            m.dstDevice = reinterpret_cast<unsigned long long>(dst);
+        else
+            m.dstHost = dst;
+        m.dstPitch = dpitch;
+        m.WidthInBytes = width;
+        m.Height = height;
+        return memcpy2DAsync(&m, stream) == 0;
+    }
+
+    bool sync(void* stream) { return streamSync(stream) == 0; }
+};
+
+Cuda& cuda()
+{
+    static Cuda c;
+    return c;
+}
 
 std::string logPath()
 {
@@ -114,7 +200,9 @@ int runWait(std::vector<std::string> args)
 }
 
 // All workers run in rlp-vs.slice, whose MemoryHigh brakes them together (not
-// Resolve). Created on first use with 4 GB; false if there is no systemd.
+// Resolve). No swap for them: braking into swap fills it, and then oomd kills
+// Resolve, the biggest unit it may kill. Created on first use with 4 GB;
+// false if there is no systemd.
 bool workerSlice()
 {
     static int ok = -1;
@@ -130,13 +218,14 @@ bool workerSlice()
         if (FILE* f = fopen(path.c_str(), "w")) {
             fputs("# VapourSynth workers of the rlp_vapoursynth OpenFX plugin, all together.\n"
                   "# Set from Resolve with the effects' \"VapourSynth memory\" control.\n"
-                  "[Slice]\nMemoryHigh=4G\nManagedOOMMemoryPressure=auto\n", f);
+                  "[Slice]\nMemoryHigh=4G\nMemorySwapMax=0\nManagedOOMMemoryPressure=auto\n", f);
             fclose(f);
         }
         runWait({ "systemctl", "--user", "daemon-reload" });
     }
     ok = runWait({ "systemctl", "--user", "cat", "rlp-vs.slice" }) == 0; // fails without a user bus
     if (!ok) logf("no systemd user session: VapourSynth memory is not capped");
+    else runWait({ "systemctl", "--user", "set-property", "rlp-vs.slice", "MemorySwapMax=0" }); // older slices
     return ok;
 }
 
@@ -145,7 +234,7 @@ void setWorkerMemory(int gb)
     if (!workerSlice()) return;
     const int rc = runWait({ "systemctl", "--user", "set-property", "rlp-vs.slice",
                              "MemoryHigh=" + std::to_string(gb) + "G", "MemoryMax=infinity",
-                             "MemorySwapMax=infinity",
+                             "MemorySwapMax=0",
                              "ManagedOOMMemoryPressure=auto" }); // the brake makes pressure: no oomd kill
     logf("VapourSynth memory cap set to %d GB (rc %d)", gb, rc);
 }
@@ -372,6 +461,10 @@ void describeCommon(OFX::ImageEffectDescriptor& d, const std::string& label, con
     d.setRenderTwiceAlways(false);
     d.setSupportsMultipleClipPARs(false);
     d.setRenderThreadSafety(OFX::eRenderInstanceSafe);
+    if (cuda().ok && !getenv("RLP_VS_NO_CUDA")) {
+        d.setSupportsCudaRender(true);
+        d.setSupportsCudaStream(true);
+    }
 }
 
 OFX::PageParamDescriptor* describeClips(OFX::ImageEffectDescriptor& d)
@@ -447,10 +540,31 @@ protected:
         if (!x || !y) return false;
         const OfxRectI bx = x->getBounds(), by = y->getBounds();
         if (bx.x2 - bx.x1 != by.x2 - by.x1 || bx.y2 - bx.y1 != by.y2 - by.y1) return false;
-        for (int row = 0; row < bx.y2 - bx.y1; ++row) {
-            const float* p = static_cast<const float*>(x->getPixelAddress(bx.x1, bx.y1 + row));
-            const float* q = static_cast<const float*>(y->getPixelAddress(by.x1, by.y1 + row));
-            if (p && q && memcmp(p, q, size_t(bx.x2 - bx.x1) * 4 * sizeof(float))) return false;
+        const int w = bx.x2 - bx.x1, h = bx.y2 - bx.y1;
+        std::vector<float> px, py;
+        if (!readImage(x.get(), px) || !readImage(y.get(), py)) return false;
+        return memcmp(px.data(), py.data(), size_t(w) * h * 4 * sizeof(float)) == 0;
+    }
+
+    // Host memory or CUDA device memory, whichever the host gave this render.
+    bool m_Gpu = false;
+    void* m_Stream = nullptr;
+
+    // A whole RGBA image as packed rows (OFX order, bottom-up) in host memory.
+    bool readImage(OFX::Image* img, std::vector<float>& out)
+    {
+        const OfxRectI b = img->getBounds();
+        const int w = b.x2 - b.x1, h = b.y2 - b.y1;
+        out.resize(size_t(w) * h * 4);
+        const size_t rb = size_t(w) * 4 * sizeof(float);
+        if (m_Gpu)
+            return cuda().copy(out.data(), rb, false, img->getPixelAddress(b.x1, b.y1), img->getRowBytes(), true, rb,
+                               h, m_Stream) &&
+                   cuda().sync(m_Stream);
+        for (int y = 0; y < h; ++y) {
+            const void* p = img->getPixelAddress(b.x1, b.y1 + y);
+            if (!p) return false;
+            memcpy(&out[size_t(y) * w * 4], p, rb);
         }
         return true;
     }
@@ -493,10 +607,12 @@ VSEffect::Rect VSEffect::sourceRect(OFX::Image* src, int W, int H, int mode)
         // Auto: the picture of an unscaled clip is opaque, Resolve's padding
         // around it is not.
         const OfxRectI b = src->getBounds();
+        const int bw = b.x2 - b.x1;
+        std::vector<float> pix;
+        if (!readImage(src, pix)) return { 0, 0, W & ~1, H & ~1 };
         int x1 = W, x2 = -1, y1 = H, y2 = -1;
-        for (int y = 0; y < H; ++y) {
-            const float* p = static_cast<const float*>(src->getPixelAddress(b.x1, b.y1 + y));
-            if (!p) continue;
+        for (int y = 0; y < std::min(H, b.y2 - b.y1); ++y) {
+            const float* p = &pix[size_t(y) * bw * 4];
             for (int x = 0; x < W; ++x)
                 if (p[4 * x + 3] > 0.001f) {
                     x1 = std::min(x1, x);
@@ -530,10 +646,24 @@ void VSEffect::sendFrame(int64_t k, const Rect& r, double t0, int step)
     const int rows = m_Rows > 0 && m_Rows < r.h ? int(m_Rows) : r.h;
     const size_t plane = size_t(r.w) * rows;
     std::vector<float> buf(3 * plane);
-    for (int row = 0; row < rows; ++row) {
+    auto rowAddr = [&](int row) {
         const int srow = rows == r.h ? row : int(std::floor((row + 0.5) / (double(rows) / r.h)));
         // Worker rows run top-down, OFX rows bottom-up.
-        const float* p = static_cast<const float*>(img->getPixelAddress(b.x1 + r.x, b.y1 + r.y + r.h - 1 - srow));
+        return img->getPixelAddress(b.x1 + r.x, b.y1 + r.y + r.h - 1 - srow);
+    };
+    std::vector<float> staged; // CUDA: the rows wanted, brought over first
+    if (m_Gpu) {
+        const size_t rb = size_t(r.w) * 4 * sizeof(float);
+        staged.resize(size_t(r.w) * 4 * rows);
+        bool ok = true;
+        for (int row = 0; row < rows && ok; ++row) {
+            const void* a = rowAddr(row);
+            ok = a && cuda().copy(&staged[size_t(row) * r.w * 4], rb, false, a, rb, true, rb, 1, m_Stream);
+        }
+        if (!ok || !cuda().sync(m_Stream)) staged.assign(staged.size(), 0.f);
+    }
+    for (int row = 0; row < rows; ++row) {
+        const float* p = m_Gpu ? &staged[size_t(row) * r.w * 4] : static_cast<const float*>(rowAddr(row));
         if (!p) continue;
         for (int x = 0; x < r.w; ++x)
             for (int c = 0; c < 3; ++c) buf[c * plane + size_t(row) * r.w + x] = p[4 * x + c];
@@ -599,6 +729,8 @@ void VSEffect::doRender(const OFX::RenderArguments& args)
     const auto r0 = std::chrono::steady_clock::now();
     auto ms = [&r0] { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - r0).count(); };
     m_ClipRate = args.fieldToRender == OFX::eFieldNone;
+    m_Gpu = args.isEnabledCudaRender && cuda().ok && cuda().bind();
+    m_Stream = m_Gpu ? args.pCudaStream : nullptr;
     std::unique_ptr<OFX::Image> dst(m_Dst->fetchImage(args.time));
     if (trace)
         logf("render t=%g host=%s scale=%g,%g depth=%d comps=%d field=%d", args.time, OFX::getImageEffectHostDescription()->hostName.c_str(), args.renderScale.x,
@@ -700,15 +832,23 @@ void VSEffect::doRender(const OFX::RenderArguments& args)
     } catch (...) {
     }
     const float* o = reinterpret_cast<const float*>(out.data());
+    std::vector<float> staged(m_Gpu ? size_t(W) * H * 4 : 0); // CUDA: built here, sent up in one copy
     for (int y = 0; y < H; ++y) {
-        float* d = static_cast<float*>(dst->getPixelAddress(db.x1, db.y1 + y));
+        float* d = m_Gpu ? &staged[size_t(y) * W * 4] : static_cast<float*>(dst->getPixelAddress(db.x1, db.y1 + y));
         const size_t row = size_t(H - 1 - y) * W;
         for (int x = 0; x < W; ++x) {
             for (int c = 0; c < 3; ++c) d[4 * x + c] = out.empty() ? 0.f : o[c * plane + row + x];
             d[4 * x + 3] = 1.f;
         }
     }
-    if (trace) logf("  timing: render total %.0f ms", ms());
+    if (m_Gpu) {
+        const size_t rb = size_t(W) * 4 * sizeof(float);
+        if (!cuda().copy(dst->getPixelAddress(db.x1, db.y1), dst->getRowBytes(), true, staged.data(), rb, false, rb, H,
+                         m_Stream) ||
+            !cuda().sync(m_Stream))
+            logf("render t=%g: CUDA copy to the output failed", args.time);
+    }
+    if (trace) logf("  timing: render total %.0f ms (%s)", ms(), m_Gpu ? "cuda" : "cpu");
 }
 
 // --------------------------------------------------------------- QTGMC

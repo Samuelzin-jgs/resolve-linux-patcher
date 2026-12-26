@@ -77,9 +77,13 @@ def send_frame(f):
 def reader():
     """Route the plugin's messages: frames to pull(), the rest to main(); None at EOF."""
     while True:
-        hdr = _in.read(9)
-        n = struct.unpack('<Q', hdr[1:])[0] if len(hdr) == 9 else 0
-        data = _in.read(n) if len(hdr) == 9 else b''
+        try:
+            hdr = _in.read(9)
+            n = struct.unpack('<Q', hdr[1:])[0] if len(hdr) == 9 else 0
+            data = _in.read(n) if len(hdr) == 9 else b''
+        except OSError:  # the host went away
+            hdr = data = b''
+            n = 1
         if len(hdr) < 9 or len(data) < n:
             _msgs.put(None)
             _frames.put((b'', b''))
@@ -387,13 +391,14 @@ def main():
                 ahead = {}
                 print(f'rlp-vs: configure {data.decode()}', file=sys.stderr)
                 cfg = json.loads(data)
-                # Half the budget for the cache, half for the frames being worked on.
-                core.max_cache_size = max(256, cfg.get('mem_gb', 4) * 512)
+                # A quarter of the budget for the cache, a quarter for frames worked
+                # on ahead; the rest is headroom (several effects share the budget).
+                core.max_cache_size = max(256, cfg.get('mem_gb', 4) * 256)
                 nh = input_lines(cfg)
                 send(b'L', struct.pack('<q', nh))  # before build: it already pulls frames
                 node = build(cfg, nh)
-                # As many frames ahead as a quarter of the memory budget holds, at most 8.
-                depth = max(1, min(8, cfg.get('mem_gb', 4) * 2**28 // (12 * cfg['out_w'] * cfg['out_h'])))
+                # As many frames ahead as a quarter of the memory budget holds, at most 4.
+                depth = max(1, min(4, cfg.get('mem_gb', 4) * 2**28 // (12 * cfg['out_w'] * cfg['out_h'])))
                 send(b'K')
             elif tag == b'R':
                 if node is None:

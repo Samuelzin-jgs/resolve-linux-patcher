@@ -156,8 +156,9 @@ build it with `make -C src/vsofx`, copy `build/rlp_vapoursynth.ofx.bundle` to
 `~/.local/share/resolve-linux-patcher/vapoursynth/` (`site/vapoursynth/plugins`,
 `vsscripts`). The VapourSynth workers (not Resolve) share a memory limit, 4 GB
 by default: set it with any effect's **VapourSynth memory (GB)** control. It is a
-systemd user slice, `rlp-vs.slice` (MemoryHigh: above it VapourSynth is slowed, not killed), plus
-VapourSynth's own frame cache, which gets half of it.
+systemd user slice, `rlp-vs.slice` (MemoryHigh: above it VapourSynth is slowed, not killed; no swap,
+since braking into swap fills it and systemd-oomd then kills Resolve). VapourSynth's frame cache gets a
+quarter of it and the frames worked on ahead another quarter; effects in use share the limit.
 
 For QTGMC the effect must see the untouched fields:
 - untick **Clip Attributes → Enable Deinterlacing** (Resolve turns it on for
