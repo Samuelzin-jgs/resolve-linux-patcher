@@ -454,25 +454,6 @@ protected:
         return true;
     }
 
-    // Timeline frames per source frame, as m_Pairs: 1 two, 0 one, -1 not known.
-    // The host's unmapped (media) rate against the output rate when it has
-    // one, so frame blending or optical flow on the clip changes nothing;
-    // else whether the input shows each picture twice.
-    int framesPerSource(double t, double t0, bool trace)
-    {
-        double media = 0, out = 0;
-        try {
-            media = m_Src->getUnmappedFrameRate();
-            out = getFrameRate();
-        } catch (...) {
-            media = 0;
-        }
-        if (trace) logf("  rates: media %g output %g", media, out);
-        if (media > 1 && out > 1 && out / media > 1.5) return 1;
-        // Rates equal or unknown (a host may report the mapped rate): look.
-        if (m_Detected < 0) m_Detected = detectPairs(t, t0);
-        return m_Detected;
-    }
     int m_Detected = -1; // detectPairs' answer, once it has one
 
     // Pairs only if a frame repeats and the next one does not, so a still
@@ -646,7 +627,12 @@ void VSEffect::doRender(const OFX::RenderArguments& args)
         }
     }
     const double t0 = range.min;
-    m_Pairs = framesPerSource(args.time, t0, trace);
+    // The Edit page takes the Rate as set: its even frames are the source's own
+    // whatever the clip's Retime, while frame blending or optical flow fills
+    // the odd ones, so repeats cannot be looked for there. A clip's Fusion
+    // comp runs at the clip's rate unless the input shows each picture twice.
+    if (m_ClipRate && m_Detected < 0) m_Detected = detectPairs(args.time, t0);
+    m_Pairs = m_ClipRate ? m_Detected : 1;
     int step = 1;
     const std::string mode = config(args.time, step);
     const int64_t total = int64_t(range.max - range.min) + 1;
@@ -733,7 +719,7 @@ protected:
         // A clip's Fusion comp runs once per clip frame: same rate only. A
         // Fusion Composition at twice the clip's rate shows each picture
         // twice, like the Edit page, and takes double rate.
-        if (rate == 0 && m_Pairs == 0) rate = 1; // the timeline has one frame per source frame
+        if (rate == 0 && m_Pairs == 0) rate = 1; // Fusion comp at the clip's own rate
         // Double rate needs a timeline at twice the clip's rate; Resolve then
         // shows each source frame twice, so source frame k sits at t0 + 2k.
         step = rate == 0 ? 2 : 1;
@@ -766,8 +752,8 @@ public:
     {
         OFX::PageParamDescriptor* page = describeClips(d);
         addChoice(d, page, "rate", "Output rate",
-                  "Double rate (60p from 60i) shows on a timeline at twice the clip's frame rate; on a "
-                  "timeline at the clip's own rate it falls back to same rate",
+                  "Double rate (60p from 60i) needs a timeline at twice the clip's frame rate; the clip's "
+                  "Retime setting does not matter",
                   { "Double rate", "Same rate" }, 0);
         addChoice(d, page, "preset", "Preset", "QTGMC preset: slower is better",
                   std::vector<const char*>(std::begin(kPresets), std::end(kPresets)), 2);
