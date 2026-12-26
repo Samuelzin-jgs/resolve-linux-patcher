@@ -20,6 +20,7 @@ needs no guessing, and VapourSynth's own cache keeps them between renders.
 """
 import json
 import os
+import select
 import struct
 import sys
 import threading
@@ -43,6 +44,7 @@ DEBUG = DEBUG if os.path.isdir(DEBUG) else None
 
 core = vs.core
 _in = sys.stdin.buffer
+IDLE_S = float(os.environ.get('RLP_VS_IDLE_S', '60'))
 _out = sys.stdout.buffer
 # Keep VapourSynth's chatter out of the protocol stream.
 sys.stdout = sys.stderr
@@ -317,6 +319,10 @@ def main():
         send(b'E', f'VapourSynth filters not found in {RUNTIME}'.encode())
     node = None
     while True:
+        # Idle a minute: quit and free the memory; the plugin starts a new worker when needed.
+        # (Select on the fd is safe: the plugin waits for each reply, so nothing sits in _in's buffer.)
+        if not select.select([_in], [], [], IDLE_S)[0]:
+            sys.exit(0)
         tag, data = recv()
         try:
             if tag == b'C':

@@ -129,7 +129,7 @@ bool workerSlice()
         if (FILE* f = fopen(path.c_str(), "w")) {
             fputs("# VapourSynth workers of the rlp_vapoursynth OpenFX plugin, all together.\n"
                   "# Set from Resolve with the effects' \"VapourSynth memory\" control.\n"
-                  "[Slice]\nMemoryHigh=4G\n", f);
+                  "[Slice]\nMemoryHigh=4G\nManagedOOMMemoryPressure=auto\n", f);
             fclose(f);
         }
         runWait({ "systemctl", "--user", "daemon-reload" });
@@ -144,7 +144,8 @@ void setWorkerMemory(int gb)
     if (!workerSlice()) return;
     const int rc = runWait({ "systemctl", "--user", "set-property", "rlp-vs.slice",
                              "MemoryHigh=" + std::to_string(gb) + "G", "MemoryMax=infinity",
-                             "MemorySwapMax=infinity" });
+                             "MemorySwapMax=infinity",
+                             "ManagedOOMMemoryPressure=auto" }); // the brake makes pressure: no oomd kill
     logf("VapourSynth memory cap set to %d GB (rc %d)", gb, rc);
 }
 
