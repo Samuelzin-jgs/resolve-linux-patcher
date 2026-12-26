@@ -420,4 +420,22 @@ DVD_SIGNATURES = [
         kind="ref",
         desc="MKV video decoder: registry lookup, fourcc in r12",
     ),
+    # Clip Attributes hides "Enable Deinterlacing" when the project setup
+    # says so (setup+0x4798 == 2, the getter's result xor 1 is the checkbox's
+    # visible flag). Both callers of the video-controls show/hide function:
+    #   mov rdi,rax ; call getter ; [mov [rsp+0x56],al] ; xor al,1 ;
+    #   xor esi,esi ; cmp dword [rbx+0x158],2     <- hook here, force al = 1
+    # The render still honours the clip's Off (GsTask::CalculateDeinterlaceParams).
+    Signature(
+        name="dvd_deint_show1",
+        pattern="48 89 c7 e8 ?? ?? ?? ?? 88 44 24 56 34 01 31 f6 83 bb 58 01 00 00 02",
+        kind="ref",
+        desc="Clip Attributes: Enable Deinterlacing visibility (dialog open)",
+    ),
+    Signature(
+        name="dvd_deint_show2",
+        pattern="48 89 c7 e8 ?? ?? ?? ?? 34 01 31 f6 83 bb 58 01 00 00 02",
+        kind="ref",
+        desc="Clip Attributes: Enable Deinterlacing visibility (refresh)",
+    ),
 ]

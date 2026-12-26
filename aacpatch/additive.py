@@ -385,7 +385,10 @@ def resolve_dvd(buf, em):
             # the instruction after `mov esi, <type>` at each registry lookup
             "reg_fmt": va(sig["dvd_reg_fmt"] + 11),
             "reg_info": va(sig["dvd_reg_info"] + 8),
-            "reg_dec": va(sig["dvd_reg_dec"] + 5)}
+            "reg_dec": va(sig["dvd_reg_dec"] + 5),
+            # the `cmp dword [rbx+0x158],2` after `xor al,1` at each caller
+            "deint_show1": va(sig["dvd_deint_show1"] + 16),
+            "deint_show2": va(sig["dvd_deint_show2"] + 12)}
 
 
 def dvd_patch_args(d):
@@ -400,7 +403,11 @@ def dvd_patch_args(d):
             "-M", f"addr={d['reg_info']:#x}",
             "-P", f"before mkv_mpeg2_regtype(r12,&rsi,{d['m2v1_key']:#x})@{b}",
             "-M", f"addr={d['reg_dec']:#x}",
-            "-P", f"before mkv_mpeg2_regtype(r12,&rsi,{d['m2v1_key']:#x})@{b}"]
+            "-P", f"before mkv_mpeg2_regtype(r12,&rsi,{d['m2v1_key']:#x})@{b}",
+            "-M", f"addr={d['deint_show1']:#x}",
+            "-P", f"before deint_checkbox_show(&rax)@{b}",
+            "-M", f"addr={d['deint_show2']:#x}",
+            "-P", f"before deint_checkbox_show(&rax)@{b}"]
 
 
 def opus_patch_args(o):

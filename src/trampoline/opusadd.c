@@ -470,3 +470,10 @@ void mkv_mpeg2_regtype_sp(long rsp, long *rsi, long key)
 {
     mkv_mpeg2_regtype(*(const long *)(rsp + 0x10), rsi, key);
 }
+
+/* Clip Attributes: al is the "Enable Deinterlacing" checkbox's visible flag;
+ * Resolve 21 clears it for the whole project. Always show it. */
+void deint_checkbox_show(long *rax)
+{
+    *rax = (*rax & ~0xffL) | 1;
+}
