@@ -323,6 +323,17 @@ void addChoice(OFX::ImageEffectDescriptor& d, OFX::PageParamDescriptor* page, co
     page->addChild(*p);
 }
 
+static const int kLines[] = { 0, 480, 486, 576, 720, 1080 };
+
+void addLines(OFX::ImageEffectDescriptor& d, OFX::PageParamDescriptor* page)
+{
+    addChoice(d, page, "lines", "Source lines",
+              "The clip's own line count. When Resolve has scaled the clip to the timeline, the effect "
+              "shrinks it back to these lines first, so Scaling can stay at Fit/Fill. Auto: 480 / 576 "
+              "by frame rate for 4:3, 1080 for wider pictures",
+              { "Auto", "480", "486", "576", "720", "1080" }, 0);
+}
+
 void addCommon(OFX::ImageEffectDescriptor& d, OFX::PageParamDescriptor* page)
 {
     addChoice(d, page, "srcsize", "Source area",
@@ -407,6 +418,7 @@ public:
         if (name == "restart") {
             m_Worker.stop();
             m_Config.clear();
+            m_Detected = -1;
         } else if (name == "memgb" && args.reason == OFX::eChangeUserEdit) {
             int gb;
             fetchIntParam("memgb")->getValue(gb);
@@ -424,6 +436,53 @@ protected:
     // Resolve's Fusion page renders field "none" and one call per clip frame;
     // the Edit page renders field "both" at the timeline's rate.
     bool m_ClipRate = false;
+    // Fusion: 1 if the input shows each picture twice (a comp at twice the
+    // clip's rate, where double-rate QTGMC fits), 0 if not, -1 not known yet.
+    int m_Pairs = -1;
+
+    bool samePicture(double a, double b)
+    {
+        std::unique_ptr<OFX::Image> x(m_Src->fetchImage(a)), y(m_Src->fetchImage(b));
+        if (!x || !y) return false;
+        const OfxRectI bx = x->getBounds(), by = y->getBounds();
+        if (bx.x2 - bx.x1 != by.x2 - by.x1 || bx.y2 - bx.y1 != by.y2 - by.y1) return false;
+        for (int row = 0; row < bx.y2 - bx.y1; ++row) {
+            const float* p = static_cast<const float*>(x->getPixelAddress(bx.x1, bx.y1 + row));
+            const float* q = static_cast<const float*>(y->getPixelAddress(by.x1, by.y1 + row));
+            if (p && q && memcmp(p, q, size_t(bx.x2 - bx.x1) * 4 * sizeof(float))) return false;
+        }
+        return true;
+    }
+
+    // Timeline frames per source frame, as m_Pairs: 1 two, 0 one, -1 not known.
+    // The host's unmapped (media) rate against the output rate when it has
+    // one, so frame blending or optical flow on the clip changes nothing;
+    // else whether the input shows each picture twice.
+    int framesPerSource(double t, double t0, bool trace)
+    {
+        double media = 0, out = 0;
+        try {
+            media = m_Src->getUnmappedFrameRate();
+            out = getFrameRate();
+        } catch (...) {
+            media = 0;
+        }
+        if (trace) logf("  rates: media %g output %g", media, out);
+        if (media > 1 && out > 1 && out / media > 1.5) return 1;
+        // Rates equal or unknown (a host may report the mapped rate): look.
+        if (m_Detected < 0) m_Detected = detectPairs(t, t0);
+        return m_Detected;
+    }
+    int m_Detected = -1; // detectPairs' answer, once it has one
+
+    // Pairs only if a frame repeats and the next one does not, so a still
+    // scene proves nothing (-1: ask again later).
+    int detectPairs(double t, double t0)
+    {
+        const double a = t - std::fmod(t - t0, 2.0);
+        if (!samePicture(a, a + 1)) return 0;
+        return samePicture(a + 1, a + 2) ? -1 : 1;
+    }
 
 private:
     struct Rect { int x, y, w, h; }; // OFX coordinates (y up), relative to image bounds
@@ -559,12 +618,16 @@ void VSEffect::doRender(const OFX::RenderArguments& args)
     int srcsize;
     m_SrcSize->getValueAtTime(args.time, srcsize);
     std::unique_ptr<OFX::Image> cur(m_Src->fetchImage(args.time));
-    const Rect r = sourceRect(cur.get(), W, H, srcsize);
+    int SW = W, SH = H; // the source can be smaller than the output (NNEDI3 in Fusion)
+    if (cur) {
+        const OfxRectI sb = cur->getBounds();
+        SW = std::min(W, sb.x2 - sb.x1);
+        SH = std::min(H, sb.y2 - sb.y1);
+    }
+    const Rect r = sourceRect(cur.get(), SW, SH, srcsize);
     cur.reset();
     if (trace) logf("  rect %d,%d %dx%d of %dx%d", r.x, r.y, r.w, r.h, W, H);
 
-    int step = 1;
-    const std::string mode = config(args.time, step);
     // Fusion leaves some clip properties out; fall back to the effect's own.
     OfxRangeD range;
     try {
@@ -583,6 +646,9 @@ void VSEffect::doRender(const OFX::RenderArguments& args)
         }
     }
     const double t0 = range.min;
+    m_Pairs = framesPerSource(args.time, t0, trace);
+    int step = 1;
+    const std::string mode = config(args.time, step);
     const int64_t total = int64_t(range.max - range.min) + 1;
     const int64_t frames = std::max<int64_t>(1, (total + step - 1) / step);
     const int64_t n = int64_t(std::llround(args.time - t0));
@@ -646,6 +712,7 @@ public:
         m_Rate = fetchChoiceParam("rate");
         m_Preset = fetchChoiceParam("preset");
         m_Field = fetchChoiceParam("fieldorder");
+        m_Lines = fetchChoiceParam("lines");
     }
 
 protected:
@@ -663,20 +730,24 @@ protected:
                 tff = true;
             }
         }
-        // Fusion evaluates the comp once per clip frame, so it can only take
-        // same-rate output.
-        if (m_ClipRate) rate = 1;
+        // A clip's Fusion comp runs once per clip frame: same rate only. A
+        // Fusion Composition at twice the clip's rate shows each picture
+        // twice, like the Edit page, and takes double rate.
+        if (rate == 0 && m_Pairs == 0) rate = 1; // the timeline has one frame per source frame
         // Double rate needs a timeline at twice the clip's rate; Resolve then
         // shows each source frame twice, so source frame k sits at t0 + 2k.
         step = rate == 0 ? 2 : 1;
         char b[160];
-        snprintf(b, sizeof b, "\"mode\":\"qtgmc\",\"rate\":\"%s\",\"preset\":%d,\"tff\":%s",
-                 rate == 0 ? "double" : "single", preset, tff ? "true" : "false");
+        int lines;
+        m_Lines->getValueAtTime(t, lines);
+        snprintf(b, sizeof b, "\"mode\":\"qtgmc\",\"rate\":\"%s\",\"preset\":%d,\"tff\":%s,\"lines\":%d",
+                 rate == 0 ? "double" : "single", preset, tff ? "true" : "false", kLines[lines]);
         return b;
     }
 
 private:
     OFX::ChoiceParam* m_Rate;
+    OFX::ChoiceParam* m_Lines;
     OFX::ChoiceParam* m_Preset;
     OFX::ChoiceParam* m_Field;
 };
@@ -695,13 +766,15 @@ public:
     {
         OFX::PageParamDescriptor* page = describeClips(d);
         addChoice(d, page, "rate", "Output rate",
-                  "Double rate (50p from 50i) needs a timeline at twice the clip's frame rate",
+                  "Double rate (60p from 60i) shows on a timeline at twice the clip's frame rate; on a "
+                  "timeline at the clip's own rate it falls back to same rate",
                   { "Double rate", "Same rate" }, 0);
         addChoice(d, page, "preset", "Preset", "QTGMC preset: slower is better",
                   std::vector<const char*>(std::begin(kPresets), std::end(kPresets)), 2);
         addChoice(d, page, "fieldorder", "Field dominance",
                   "Automatic uses the field order Resolve reports for the clip (Clip Attributes)",
                   { "Automatic", "Top field first", "Bottom field first" }, 0);
+        addLines(d, page);
         addCommon(d, page);
     }
 
@@ -718,6 +791,7 @@ public:
         m_Factor = fetchChoiceParam("factor");
         m_Aspect = fetchChoiceParam("aspect");
         m_Quality = fetchChoiceParam("quality");
+        m_Lines = fetchChoiceParam("lines");
     }
 
 protected:
@@ -725,13 +799,14 @@ protected:
     {
         static const char* const aspects[] = { "square", "4:3", "16:9" };
         static const char* const factors[] = { "1.5", "2", "3", "4" };
-        int factor, aspect, quality;
+        int factor, aspect, quality, lines;
         m_Factor->getValueAtTime(t, factor);
         m_Aspect->getValueAtTime(t, aspect);
         m_Quality->getValueAtTime(t, quality);
-        char b[160];
-        snprintf(b, sizeof b, "\"mode\":\"nnedi3\",\"factor\":%s,\"aspect\":\"%s\",\"quality\":%d",
-                 factors[factor], aspects[aspect], quality);
+        m_Lines->getValueAtTime(t, lines);
+        char b[192];
+        snprintf(b, sizeof b, "\"mode\":\"nnedi3\",\"factor\":%s,\"aspect\":\"%s\",\"quality\":%d,\"lines\":%d",
+                 factors[factor], aspects[aspect], quality, kLines[lines]);
         return b;
     }
 
@@ -739,6 +814,7 @@ private:
     OFX::ChoiceParam* m_Factor;
     OFX::ChoiceParam* m_Aspect;
     OFX::ChoiceParam* m_Quality;
+    OFX::ChoiceParam* m_Lines;
 };
 
 class NNEDI3Factory : public OFX::PluginFactoryHelper<NNEDI3Factory>
@@ -755,13 +831,15 @@ public:
     {
         OFX::PageParamDescriptor* page = describeClips(d);
         addChoice(d, page, "factor", "Scale",
-                  "Enlarge the source; if that does not fit the timeline it is shrunk to fit",
+                  "Enlarge the source; if that does not fit the timeline it is shrunk to fit. A clip that "
+                  "Resolve already scaled to the timeline is redone with NNEDI3 at the size it has there",
                   { "1.5x", "2x", "3x", "4x" }, 1);
         addChoice(d, page, "aspect", "Display aspect",
                   "Square keeps the pixel grid; 4:3 / 16:9 resize the width for SD sources",
                   { "Square pixels", "4:3", "16:9" }, 0);
         addChoice(d, page, "quality", "Quality", "Higher is sharper and slower",
                   { "Fast", "Normal", "High", "Maximum" }, 2);
+        addLines(d, page);
         addCommon(d, page);
     }
 

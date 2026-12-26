@@ -226,6 +226,28 @@ def rpow2(clip, factor, w, h, quality):
     return core.resize.Spline36(clip, w, h, src_left=-0.5, src_top=-0.5)
 
 
+def native_lines(cfg, sw, sh):
+    """The source's own line count when Resolve has scaled the clip to the
+    timeline (Scaling other than Crop); 0 if the picture is already native."""
+    lines = cfg.get('lines', 0)
+    if lines:
+        return lines if sh > lines else 0
+    if sh <= 1088:  # no interlaced format is taller
+        return 0
+    if sw / sh >= 1.6:
+        return 1080
+    fps = cfg['fps_num'] / cfg['fps_den']
+    return 576 if round(fps) in (25, 50) else 480
+
+
+def to_native(clip, sw, sh, nh):
+    """Undo Resolve's enlargement: across with Spline36, down by point sampling,
+    which keeps ~95% of the field structure (the other line of each pair is the
+    other field; a filter that averages lines would mix them)."""
+    nw = max(2, round(sw * nh / sh) & ~1)
+    return core.resize.Point(core.resize.Spline36(clip, nw, sh), nw, nh)
+
+
 def to_format(clip, name):
     fmt = getattr(vs, name)
     if fmt in (vs.RGB48, vs.RGBS):
@@ -288,17 +310,21 @@ def build(cfg):
         u, v = (core.resize.Spline36(c, src_left=-cfg['dx'], src_top=-cfg['dy']) for c in (u, v))
         clip = core.std.ShufflePlanes([y, u, v], [0, 0, 0], vs.YUV)
         return place(core.resize.Point(clip, format=vs.RGBS, matrix_in_s='709'), cfg)
+    nh = native_lines(cfg, sw, sh)
+    if nh:
+        clip = to_native(clip, sw, sh, nh)
     clip = core.resize.Point(clip, format=vs.YUV444P16, matrix_s='709', range_s='limited')
 
     if cfg['mode'] == 'qtgmc':
-        if sh > 1088:  # no interlaced format is taller: Resolve resized it, the fields are gone
-            raise RuntimeError(f"QTGMC got {sw}x{sh}, a resized picture: set the clip's Scaling to Crop "
-                               "(or use QTGMC in Fusion)")
         import qtgmc
         clip = core.std.SetFieldBased(clip, 2 if cfg['tff'] else 1)
         clip = qtgmc.QTGMC(clip, Preset=PRESETS[cfg['preset']], TFF=cfg['tff'],
                            FPSDivisor=2 if cfg['rate'] == 'single' else 1)
         clip = core.std.SetFieldBased(clip, 0)
+        if nh:  # back to the size the picture has on the timeline
+            clip = core.resize.Spline36(clip, sw, sh)
+    elif cfg['mode'] == 'nnedi3' and nh:  # already enlarged by Resolve: redo it with NNEDI3
+        clip = rpow2(clip, 2 if sh <= 2 * nh else 4, sw, sh, cfg['quality'])
     elif cfg['mode'] == 'nnedi3':
         k = cfg['factor']  # 1.5 / 3: double to the next power of two, then resize down
         h = round(sh * k) & ~1
