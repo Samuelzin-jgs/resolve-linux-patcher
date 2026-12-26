@@ -596,6 +596,8 @@ void VSEffect::render(const OFX::RenderArguments& args)
 void VSEffect::doRender(const OFX::RenderArguments& args)
 {
     const bool trace = access((logPath() + ".trace").c_str(), F_OK) == 0;
+    const auto r0 = std::chrono::steady_clock::now();
+    auto ms = [&r0] { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - r0).count(); };
     m_ClipRate = args.fieldToRender == OFX::eFieldNone;
     std::unique_ptr<OFX::Image> dst(m_Dst->fetchImage(args.time));
     if (trace)
@@ -664,6 +666,7 @@ void VSEffect::doRender(const OFX::RenderArguments& args)
     if (trace) logf("  range [%g,%g] fps %g cfg %s", range.min, range.max, fps, cfg.c_str());
     std::vector<char> out;
     std::string err;
+    if (trace) logf("  timing: %.0f ms before exchange", ms());
     const auto x0 = std::chrono::steady_clock::now();
     m_FetchMs = 0;
     m_Fetches = 0;
@@ -705,6 +708,7 @@ void VSEffect::doRender(const OFX::RenderArguments& args)
             d[4 * x + 3] = 1.f;
         }
     }
+    if (trace) logf("  timing: render total %.0f ms", ms());
 }
 
 // --------------------------------------------------------------- QTGMC

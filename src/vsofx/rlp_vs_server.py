@@ -20,7 +20,7 @@ needs no guessing, and VapourSynth's own cache keeps them between renders.
 """
 import json
 import os
-import select
+import queue
 import struct
 import sys
 import threading
@@ -48,27 +48,43 @@ IDLE_S = float(os.environ.get('RLP_VS_IDLE_S', '60'))
 _out = sys.stdout.buffer
 # Keep VapourSynth's chatter out of the protocol stream.
 sys.stdout = sys.stderr
-_io_lock = threading.Lock()
+_wlock = threading.Lock()     # one message at a time on stdout
+_pull_lock = threading.Lock()  # frame requests answered in order
+_frames = queue.Queue()        # 'F' replies, for pull()
+_msgs = queue.Queue()          # everything else, for main()
 
 PRESETS = ('Placebo', 'Very Slow', 'Slower', 'Slow', 'Medium', 'Fast', 'Faster',
            'Very Fast', 'Super Fast', 'Ultra Fast', 'Draft')
 
 
 def send(tag, payload=b''):
-    _out.write(tag + struct.pack('<Q', len(payload)))
-    _out.write(payload)
-    _out.flush()
+    with _wlock:
+        _out.write(tag + struct.pack('<Q', len(payload)))
+        _out.write(payload)
+        _out.flush()
 
 
-def recv():
-    hdr = _in.read(9)
-    if len(hdr) < 9:
-        sys.exit(0)
-    n = struct.unpack('<Q', hdr[1:])[0]
-    data = _in.read(n)
-    if len(data) < n:
-        sys.exit(0)
-    return hdr[:1], data
+def send_frame(f):
+    """An RGBS frame as 'O', its planes written as they are (no joined copy)."""
+    planes = [np.ascontiguousarray(np.asarray(f[p])) for p in range(3)]
+    with _wlock:
+        _out.write(b'O' + struct.pack('<Q', sum(a.nbytes for a in planes)))
+        for a in planes:
+            _out.write(memoryview(a).cast('B'))
+        _out.flush()
+
+
+def reader():
+    """Route the plugin's messages: frames to pull(), the rest to main(); None at EOF."""
+    while True:
+        hdr = _in.read(9)
+        n = struct.unpack('<Q', hdr[1:])[0] if len(hdr) == 9 else 0
+        data = _in.read(n) if len(hdr) == 9 else b''
+        if len(hdr) < 9 or len(data) < n:
+            _msgs.put(None)
+            _frames.put((b'', b''))
+            return
+        (_frames if hdr[:1] == b'F' else _msgs).put((hdr[:1], data))
 
 
 # ------------------------------------------------------------------ catalog
@@ -292,9 +308,9 @@ def build(cfg, nh):
                                fpsnum=cfg['fps_num'], fpsden=cfg['fps_den'])
 
     def pull(n, f):
-        with _io_lock:
+        with _pull_lock:
             send(b'N', struct.pack('<q', n))
-            tag, data = recv()
+            tag, data = _frames.get()
         fout = f.copy()
         if tag == b'F' and len(data) == 3 * sw * ih * 4:
             planes = np.frombuffer(data, np.float32).reshape(3, ih, sw)
@@ -350,16 +366,25 @@ def main():
         return
     if not os.path.isdir(PLUGINS) or not os.path.isdir(SCRIPTS):
         send(b'E', f'VapourSynth filters not found in {RUNTIME}'.encode())
+    threading.Thread(target=reader, daemon=True).start()
     node = None
+    ahead = {}  # frame -> future: the next frames, worked on in parallel while the host shows this one
+    last = -1
     while True:
-        # Idle a minute: quit and free the memory; the plugin starts a new worker when needed.
-        # (Select on the fd is safe: the plugin waits for each reply, so nothing sits in _in's buffer.)
-        if not select.select([_in], [], [], IDLE_S)[0]:
-            sys.exit(0)
-        tag, data = recv()
+        # Idle a minute (or the plugin gone): quit and free the memory; the
+        # plugin starts a new worker when needed. Frames still being pulled
+        # would hold a normal exit, hence _exit.
+        try:
+            msg = _msgs.get(timeout=IDLE_S)
+        except queue.Empty:
+            msg = None
+        if msg is None:
+            os._exit(0)
+        tag, data = msg
         try:
             if tag == b'C':
                 node = None
+                ahead = {}
                 print(f'rlp-vs: configure {data.decode()}', file=sys.stderr)
                 cfg = json.loads(data)
                 # Half the budget for the cache, half for the frames being worked on.
@@ -367,6 +392,8 @@ def main():
                 nh = input_lines(cfg)
                 send(b'L', struct.pack('<q', nh))  # before build: it already pulls frames
                 node = build(cfg, nh)
+                # As many frames ahead as a quarter of the memory budget holds, at most 8.
+                depth = max(1, min(8, cfg.get('mem_gb', 4) * 2**28 // (12 * cfg['out_w'] * cfg['out_h'])))
                 send(b'K')
             elif tag == b'R':
                 if node is None:
@@ -374,11 +401,16 @@ def main():
                 n = min(max(struct.unpack('<q', data)[0], 0), node.num_frames - 1)
                 # get_frame() keeps the GIL while it waits, which deadlocks
                 # against pull(); the future waits without it.
-                f = node.get_frame_async(n).result()
+                # Follow the host's stride: playback that falls behind skips frames.
+                stride = n - last if 0 < n - last <= 4 else 1
+                last = n
+                fut = ahead.pop(n, None) or node.get_frame_async(n)
+                want = [k for k in range(n + stride, n + stride * depth + 1, stride) if k < node.num_frames]
+                ahead = {k: ahead.get(k) or node.get_frame_async(k) for k in want}
+                f = fut.result()
                 if DEBUG:
                     np.save(os.path.join(DEBUG, f'out{n:05d}.npy'), np.stack([np.asarray(f[p]) for p in range(3)]))
-                send(b'O', b''.join(np.ascontiguousarray(np.asarray(f[p])).tobytes()
-                                    for p in range(3)))
+                send_frame(f)
         except Exception as e:  # report and keep serving
             send(b'E', f'{type(e).__name__}: {e}'.encode()[:4000])
 
