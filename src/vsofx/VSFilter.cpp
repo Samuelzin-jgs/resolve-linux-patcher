@@ -23,6 +23,7 @@
 #include <memory>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -73,6 +74,8 @@ struct Cuda {
     int (*ctxSetCurrent)(void*) = nullptr;
     int (*memcpy2DAsync)(const CuMemcpy2D*, void*) = nullptr;
     int (*streamSync)(void*) = nullptr;
+    int (*hostAlloc)(void**, size_t) = nullptr;
+    int (*hostFree)(void*) = nullptr;
     bool ok = false;
 
     Cuda()
@@ -85,7 +88,10 @@ struct Cuda {
         ctxSetCurrent = reinterpret_cast<int (*)(void*)>(dlsym(h, "cuCtxSetCurrent"));
         memcpy2DAsync = reinterpret_cast<int (*)(const CuMemcpy2D*, void*)>(dlsym(h, "cuMemcpy2DAsync_v2"));
         streamSync = reinterpret_cast<int (*)(void*)>(dlsym(h, "cuStreamSynchronize"));
-        ok = init && ctxGetCurrent && primaryRetain && ctxSetCurrent && memcpy2DAsync && streamSync && init(0) == 0;
+        hostAlloc = reinterpret_cast<int (*)(void**, size_t)>(dlsym(h, "cuMemAllocHost_v2"));
+        hostFree = reinterpret_cast<int (*)(void*)>(dlsym(h, "cuMemFreeHost"));
+        ok = init && ctxGetCurrent && primaryRetain && ctxSetCurrent && memcpy2DAsync && streamSync && hostAlloc &&
+             hostFree && init(0) == 0;
     }
 
     // The host's context is normally current on its render thread; if not, device 0's primary one.
@@ -126,6 +132,31 @@ Cuda& cuda()
     static Cuda c;
     return c;
 }
+
+// Page-locked host memory: copies to and from the GPU run at full speed,
+// several times faster than from ordinary memory.
+class Pinned
+{
+public:
+    ~Pinned()
+    {
+        if (m_P) cuda().hostFree(m_P);
+    }
+    float* get(size_t floats)
+    {
+        if (floats > m_N) {
+            if (m_P) cuda().hostFree(m_P);
+            void* p = nullptr;
+            m_P = cuda().hostAlloc(&p, floats * sizeof(float)) == 0 ? static_cast<float*>(p) : nullptr;
+            m_N = m_P ? floats : 0;
+        }
+        return m_P;
+    }
+
+private:
+    float* m_P = nullptr;
+    size_t m_N = 0;
+};
 
 std::string logPath()
 {
@@ -286,6 +317,11 @@ public:
     {
         int sv[2];
         if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) != 0) return false;
+        for (int fd : sv) { // frames are tens of MB: big buffers, fewer wake-ups
+            const int sz = 8 << 20;
+            setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sz, sizeof sz);
+            setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &sz, sizeof sz);
+        }
         m_Pid = spawnWorker(sv[1], {});
         close(sv[1]);
         if (m_Pid < 0) {
@@ -549,6 +585,10 @@ protected:
     // Host memory or CUDA device memory, whichever the host gave this render.
     bool m_Gpu = false;
     void* m_Stream = nullptr;
+    Pinned m_InPin, m_OutPin;
+    // CUDA: the Auto source area, measured once per frame size (it means
+    // reading the whole frame back from the GPU).
+    std::tuple<int, int, int> m_RectKey { -1, -1, -1 };
 
     // A whole RGBA image as packed rows (OFX order, bottom-up) in host memory.
     bool readImage(OFX::Image* img, std::vector<float>& out)
@@ -582,6 +622,7 @@ protected:
 
 private:
     struct Rect { int x, y, w, h; }; // OFX coordinates (y up), relative to image bounds
+    Rect m_Rect {};                  // with m_RectKey
 
     Rect sourceRect(OFX::Image* src, int W, int H, int mode);
     bool exchange(const std::string& cfg, int64_t n, const Rect& r, double t0, int step,
@@ -651,19 +692,22 @@ void VSEffect::sendFrame(int64_t k, const Rect& r, double t0, int step)
         // Worker rows run top-down, OFX rows bottom-up.
         return img->getPixelAddress(b.x1 + r.x, b.y1 + r.y + r.h - 1 - srow);
     };
-    std::vector<float> staged; // CUDA: the rows wanted, brought over first
-    if (m_Gpu) {
+    float* staged = nullptr; // CUDA: the rows wanted, brought over first
+    if (m_Gpu && (staged = m_InPin.get(size_t(r.w) * 4 * rows))) {
         const size_t rb = size_t(r.w) * 4 * sizeof(float);
-        staged.resize(size_t(r.w) * 4 * rows);
         bool ok = true;
         for (int row = 0; row < rows && ok; ++row) {
             const void* a = rowAddr(row);
-            ok = a && cuda().copy(&staged[size_t(row) * r.w * 4], rb, false, a, rb, true, rb, 1, m_Stream);
+            ok = a && cuda().copy(staged + size_t(row) * r.w * 4, rb, false, a, rb, true, rb, 1, m_Stream);
         }
-        if (!ok || !cuda().sync(m_Stream)) staged.assign(staged.size(), 0.f);
+        if (!ok || !cuda().sync(m_Stream)) memset(staged, 0, size_t(r.w) * 4 * rows * sizeof(float));
+    }
+    if (m_Gpu && !staged) {
+        m_Worker.send('F', nullptr, 0);
+        return;
     }
     for (int row = 0; row < rows; ++row) {
-        const float* p = m_Gpu ? &staged[size_t(row) * r.w * 4] : static_cast<const float*>(rowAddr(row));
+        const float* p = m_Gpu ? staged + size_t(row) * r.w * 4 : static_cast<const float*>(rowAddr(row));
         if (!p) continue;
         for (int x = 0; x < r.w; ++x)
             for (int c = 0; c < 3; ++c) buf[c * plane + size_t(row) * r.w + x] = p[4 * x + c];
@@ -752,7 +796,14 @@ void VSEffect::doRender(const OFX::RenderArguments& args)
         SW = std::min(W, sb.x2 - sb.x1);
         SH = std::min(H, sb.y2 - sb.y1);
     }
-    const Rect r = sourceRect(cur.get(), SW, SH, srcsize);
+    // shortcut: on CUDA a clip whose position animates keeps the first Auto area; measure per frame if that matters.
+    const auto key = std::make_tuple(SW, SH, srcsize);
+    const bool cached = m_Gpu && key == m_RectKey;
+    const Rect r = cached ? m_Rect : sourceRect(cur.get(), SW, SH, srcsize);
+    if (m_Gpu && !cached) {
+        m_RectKey = key;
+        m_Rect = r;
+    }
     cur.reset();
     if (trace) logf("  rect %d,%d %dx%d of %dx%d", r.x, r.y, r.w, r.h, W, H);
 
@@ -832,18 +883,28 @@ void VSEffect::doRender(const OFX::RenderArguments& args)
     } catch (...) {
     }
     const float* o = reinterpret_cast<const float*>(out.data());
-    std::vector<float> staged(m_Gpu ? size_t(W) * H * 4 : 0); // CUDA: built here, sent up in one copy
-    for (int y = 0; y < H; ++y) {
-        float* d = m_Gpu ? &staged[size_t(y) * W * 4] : static_cast<float*>(dst->getPixelAddress(db.x1, db.y1 + y));
-        const size_t row = size_t(H - 1 - y) * W;
-        for (int x = 0; x < W; ++x) {
-            for (int c = 0; c < 3; ++c) d[4 * x + c] = out.empty() ? 0.f : o[c * plane + row + x];
-            d[4 * x + 3] = 1.f;
+    float* staged = m_Gpu ? m_OutPin.get(size_t(W) * H * 4) : nullptr; // CUDA: built here, sent up in one copy
+    if (m_Gpu && !staged) OFX::throwSuiteStatusException(kOfxStatErrMemory);
+    auto rows = [&](int y0, int y1) {
+        for (int y = y0; y < y1; ++y) {
+            float* d = m_Gpu ? staged + size_t(y) * W * 4 : static_cast<float*>(dst->getPixelAddress(db.x1, db.y1 + y));
+            const size_t row = size_t(H - 1 - y) * W;
+            for (int x = 0; x < W; ++x) {
+                for (int c = 0; c < 3; ++c) d[4 * x + c] = out.empty() ? 0.f : o[c * plane + row + x];
+                d[4 * x + 3] = 1.f;
+            }
         }
+    };
+    { // planar to RGBA on a few threads: one alone takes ~10 ms at 2560x1920
+        const int n = 8;
+        std::vector<std::thread> pool;
+        for (int i = 1; i < n; ++i) pool.emplace_back(rows, H * i / n, H * (i + 1) / n);
+        rows(0, H / n);
+        for (auto& t : pool) t.join();
     }
     if (m_Gpu) {
         const size_t rb = size_t(W) * 4 * sizeof(float);
-        if (!cuda().copy(dst->getPixelAddress(db.x1, db.y1), dst->getRowBytes(), true, staged.data(), rb, false, rb, H,
+        if (!cuda().copy(dst->getPixelAddress(db.x1, db.y1), dst->getRowBytes(), true, staged, rb, false, rb, H,
                          m_Stream) ||
             !cuda().sync(m_Stream))
             logf("render t=%g: CUDA copy to the output failed", args.time);
