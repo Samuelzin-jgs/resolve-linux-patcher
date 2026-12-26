@@ -289,6 +289,9 @@ def build(cfg):
     clip = core.resize.Point(clip, format=vs.YUV444P16, matrix_s='709', range_s='limited')
 
     if cfg['mode'] == 'qtgmc':
+        if sh > 1088:  # no interlaced format is taller: Resolve resized it, the fields are gone
+            raise RuntimeError(f"QTGMC got {sw}x{sh}, a resized picture: set the clip's Scaling to Crop "
+                               "(or use QTGMC in Fusion)")
         import qtgmc
         clip = core.std.SetFieldBased(clip, 2 if cfg['tff'] else 1)
         clip = qtgmc.QTGMC(clip, Preset=PRESETS[cfg['preset']], TFF=cfg['tff'],
@@ -312,7 +315,6 @@ def main():
         return
     if not os.path.isdir(PLUGINS) or not os.path.isdir(SCRIPTS):
         send(b'E', f'VapourSynth filters not found in {RUNTIME}'.encode())
-    core.max_cache_size = int(os.environ.get('RLP_VS_CACHE_MB', '1024'))  # rlp-vs.slice caps all workers at 4 GB
     node = None
     while True:
         tag, data = recv()
@@ -320,7 +322,10 @@ def main():
             if tag == b'C':
                 node = None
                 print(f'rlp-vs: configure {data.decode()}', file=sys.stderr)
-                node = build(json.loads(data))
+                cfg = json.loads(data)
+                # Half the budget for the cache, half for the frames being worked on.
+                core.max_cache_size = max(256, cfg.get('mem_gb', 4) * 512)
+                node = build(cfg)
                 send(b'K')
             elif tag == b'R':
                 if node is None:

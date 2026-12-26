@@ -112,7 +112,7 @@ int runWait(std::vector<std::string> args)
     return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
 }
 
-// All workers run in rlp-vs.slice, whose MemoryMax caps them together (not
+// All workers run in rlp-vs.slice, whose MemoryHigh brakes them together (not
 // Resolve). Created on first use with 4 GB; false if there is no systemd.
 bool workerSlice()
 {
@@ -129,7 +129,7 @@ bool workerSlice()
         if (FILE* f = fopen(path.c_str(), "w")) {
             fputs("# VapourSynth workers of the rlp_vapoursynth OpenFX plugin, all together.\n"
                   "# Set from Resolve with the effects' \"VapourSynth memory\" control.\n"
-                  "[Slice]\nMemoryMax=4G\nMemorySwapMax=0\n", f);
+                  "[Slice]\nMemoryHigh=4G\n", f);
             fclose(f);
         }
         runWait({ "systemctl", "--user", "daemon-reload" });
@@ -143,7 +143,8 @@ void setWorkerMemory(int gb)
 {
     if (!workerSlice()) return;
     const int rc = runWait({ "systemctl", "--user", "set-property", "rlp-vs.slice",
-                             "MemoryMax=" + std::to_string(gb) + "G", "MemorySwapMax=0" });
+                             "MemoryHigh=" + std::to_string(gb) + "G", "MemoryMax=infinity",
+                             "MemorySwapMax=infinity" });
     logf("VapourSynth memory cap set to %d GB (rc %d)", gb, rc);
 }
 
@@ -330,7 +331,7 @@ void addCommon(OFX::ImageEffectDescriptor& d, OFX::PageParamDescriptor* page)
               { "Auto", "720x576", "720x480", "720x486", "Whole frame" }, 0);
     OFX::IntParamDescriptor* m = d.defineIntParam("memgb");
     m->setLabels("VapourSynth memory (GB)", "VapourSynth memory (GB)", "VapourSynth memory (GB)");
-    m->setHint("Memory cap for all VapourSynth effects together (not Resolve); applies when you change it");
+    m->setHint("VapourSynth's memory for all these effects together (not Resolve): its frame cache shrinks to fit, and above it the system slows VapourSynth down instead of killing it");
     m->setDefault(4);
     m->setRange(1, 256);
     m->setDisplayRange(1, 32);
@@ -589,8 +590,9 @@ void VSEffect::doRender(const OFX::RenderArguments& args)
     char common[400];
     snprintf(common, sizeof common,
              "\"src_w\":%d,\"src_h\":%d,\"out_w\":%d,\"out_h\":%d,\"rect_x\":%d,\"rect_y\":%d,"
-             "\"frames\":%lld,\"fps_num\":%d,\"fps_den\":1001,",
-             r.w, r.h, W, H, r.x, H - (r.y + r.h), (long long)frames, int(std::lround(fps * 1001)));
+             "\"frames\":%lld,\"fps_num\":%d,\"fps_den\":1001,\"mem_gb\":%d,",
+             r.w, r.h, W, H, r.x, H - (r.y + r.h), (long long)frames, int(std::lround(fps * 1001)),
+             fetchIntParam("memgb")->getValue());
     const std::string cfg = "{" + std::string(common) + mode + "}";
 
     if (trace) logf("  range [%g,%g] fps %g cfg %s", range.min, range.max, fps, cfg.c_str());
