@@ -3,7 +3,8 @@
 # dev-setup.sh -- populate vendor/ and prebuilt/ in a git checkout, so the
 # patcher can run without downloading a release tarball.
 #
-#   scripts/dev-setup.sh [e9patch] [pylibs] [ffmpeg]      (default: all)
+#   scripts/dev-setup.sh [e9patch] [pylibs] [ffmpeg] [plugin]      (default: all)
+#   scripts/dev-setup.sh dtv        VVC, LCEVC and MPEG-H; only when asked for
 #
 # This is the local equivalent of .github/workflows/release.yml.  The one thing
 # it deliberately does NOT reproduce is the release's old-glibc container: libs
@@ -177,6 +178,12 @@ do_plugin() {
     msg "prebuilt/webm-plugin/rlp_webm_plugin.dvcp.bundle"
 }
 
+do_dtv() {
+    info "Building the VVC, LCEVC and MPEG-H library (for this machine only)"
+    "$ROOT/src/dtvdec/build-dtv.sh"
+    msg "prebuilt/dtv/lib"
+}
+
 what=("$@"); [ ${#what[@]} -gt 0 ] || what=(pylibs e9patch ffmpeg plugin)
 for w in "${what[@]}"; do
     case "$w" in
@@ -184,7 +191,8 @@ for w in "${what[@]}"; do
         pylibs)  do_pylibs ;;
         ffmpeg)  do_ffmpeg ;;
         plugin)  do_plugin ;;
-        *) die "unknown component: $w (want e9patch | pylibs | ffmpeg | plugin)" ;;
+        dtv)     do_dtv ;;
+        *) die "unknown component: $w (want e9patch | pylibs | ffmpeg | plugin | dtv)" ;;
     esac
 done
 info "Done."

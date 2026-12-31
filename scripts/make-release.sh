@@ -55,7 +55,7 @@ else
     # dirty tree or no commits yet: copy the tracked-ish set by hand
     ( cd "$ROOT" && tar -c \
         --exclude=.git --exclude=vendor --exclude=prebuilt \
-        --exclude=dist --exclude=_ffmpeg --exclude=__pycache__ \
+        --exclude=dist --exclude=_ffmpeg --exclude=_dtv --exclude=__pycache__ \
         --exclude='*.pyc' --exclude='*.so' --exclude=testdata \
         --exclude=.pytest_cache --exclude=.ruff_cache --exclude='*.whl' \
         . ) | tar -x -C "$DEST"

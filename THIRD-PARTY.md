@@ -109,6 +109,17 @@ by `src/vp9plugin/build-plugin.sh` with both libraries linked statically.
 The plugin also links (dynamically) the LGPL FFmpeg libraries above, the ones
 installed into Resolve's `libs/`.
 
+## VVC / LCEVC / MPEG-H library — built by the user, not redistributed
+
+`src/dtvdec/build-dtv.sh` clones and builds these on the user's machine; pins are
+`DTV_*`, `LCEVC*` and `MPEGHDEC*` in `scripts/versions.sh`. Nothing built from them
+is in git or in a release.
+
+- FFmpeg 9.1, configured with `--enable-nonfree` because of mpeghdec, which makes
+  the result non-redistributable. `src/dtvdec/patches/` holds our fix to it (LGPL).
+- Fraunhofer mpeghdec: Fraunhofer's own licence, patents not included.
+- V-Nova LCEVCdec: BSD-3-Clause-Clear, patents not included.
+
 ## DaVinci Resolve IO Encode Plugin SDK — Blackmagic Design
 
 `src/vp9plugin/sdk/` holds unmodified copies of the SDK headers and C++ wrapper

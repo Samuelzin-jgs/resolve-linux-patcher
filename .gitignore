@@ -4,6 +4,7 @@
 
 # Build scratch
 /_ffmpeg/
+/_dtv/
 /dist/
 /testdata/
 __pycache__/

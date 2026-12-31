@@ -1,0 +1,157 @@
+diff --git a/libavcodec/libmpeghdec.c b/libavcodec/libmpeghdec.c
+index 29627b8..3203eb9 100644
+--- a/libavcodec/libmpeghdec.c
++++ b/libavcodec/libmpeghdec.c
+@@ -52,6 +52,12 @@ typedef struct MPEGH3DADecContext {
+     // Internal values
+     int32_t *decoder_buffer;
+     int decoder_buffer_size; ///< in samples
++    int32_t *drain_buffer;   ///< holds samples drained when the decoder queue is full
++    int drain_buffer_size;   ///< in samples
++    int64_t fake_pts;        ///< synthetic timestamp when the packet has none
++    int64_t pts_offset;      ///< makes timestamps non-negative and monotonic
++    int64_t last_pts;
++    int pts_init;
+ } MPEGH3DADecContext;
+ 
+ static av_cold int mpegh3dadec_close(AVCodecContext *avctx)
+@@ -62,6 +68,7 @@ static av_cold int mpegh3dadec_close(AVCodecContext *avctx)
+         mpeghdecoder_destroy(s->decoder);
+     s->decoder = NULL;
+     av_freep(&s->decoder_buffer);
++    av_freep(&s->drain_buffer);
+ 
+     return 0;
+ }
+@@ -107,6 +114,11 @@ static av_cold int mpegh3dadec_init(AVCodecContext *avctx)
+     if (!s->decoder_buffer)
+         return AVERROR(ENOMEM);
+ 
++    s->drain_buffer_size = s->decoder_buffer_size * 16;
++    s->drain_buffer = av_malloc_array(s->drain_buffer_size, sizeof(*s->drain_buffer));
++    if (!s->drain_buffer)
++        return AVERROR(ENOMEM);
++
+     // initialize the decoder
+     s->decoder = mpeghdecoder_init(cicp);
+     if (s->decoder == NULL) {
+@@ -133,6 +145,10 @@ static int mpegh3dadec_decode_frame(AVCodecContext *avctx, AVFrame *frame,
+     int ret;
+     MPEGH_DECODER_ERROR err;
+     MPEGH_DECODER_OUTPUT_INFO out_info;
++    int ch = avctx->ch_layout.nb_channels;
++    int drained = 0, have_new = 0, new_samples = 0, total;
++    int64_t drained_pts = AV_NOPTS_VALUE;
++    int drained_rate = 0;
+ 
+     if (!avctx->sample_rate) {
+         av_log(avctx, AV_LOG_ERROR, "Audio sample rate is not set");
+@@ -140,9 +156,47 @@ static int mpegh3dadec_decode_frame(AVCodecContext *avctx, AVFrame *frame,
+     }
+ 
+     if (avpkt->data != NULL && avpkt->size > 0) {
+-        if ((err = mpeghdecoder_processTimescale(s->decoder, avpkt->data,
+-                                                 avpkt->size, avpkt->pts,
+-                                                 avctx->sample_rate))) {
++        int64_t pts = avpkt->pts;
++        if (pts == AV_NOPTS_VALUE) {
++            /* The decoder needs increasing timestamps to release frames; without
++             * them its internal queue fills up and every packet fails. */
++            pts = s->fake_pts;
++            s->fake_pts += 1024;
++        }
++        /* The library stores timestamps as uint64_t, so negative values (common
++         * for the first audio packet) wrap around and break its queue. */
++        if (!s->pts_init) {
++            s->pts_init = 1;
++            s->pts_offset = pts < 0 ? -pts : 0;
++            s->last_pts = INT64_MIN;
++        }
++        pts += s->pts_offset;
++        if (pts <= s->last_pts)
++            pts = s->last_pts + 1;
++        s->last_pts = pts;
++        err = mpeghdecoder_processTimescale(s->decoder, avpkt->data,
++                                            avpkt->size, pts,
++                                            avctx->sample_rate);
++        if (err == MPEGH_DEC_BUFFER_ERROR) {
++            /* The internal queue is full: drain pending samples to make room,
++             * otherwise every following packet fails and audio is lost. */
++            MPEGH_DECODER_OUTPUT_INFO di;
++            while (drained + s->decoder_buffer_size / ch <= s->drain_buffer_size / ch &&
++                   mpeghdecoder_getSamples(s->decoder,
++                                           s->drain_buffer + (size_t)drained * ch,
++                                           s->drain_buffer_size - drained * ch,
++                                           &di) == MPEGH_DEC_OK) {
++                if (drained_pts == AV_NOPTS_VALUE) {
++                    drained_pts = di.ticks;
++                    drained_rate = di.sampleRate;
++                }
++                drained += di.numSamplesPerChannel;
++            }
++            err = mpeghdecoder_processTimescale(s->decoder, avpkt->data,
++                                                avpkt->size, pts,
++                                                avctx->sample_rate);
++        }
++        if (err) {
+             av_log(avctx, AV_LOG_ERROR, "mpeghdecoder_process() failed: %x\n",
+                    err);
+             return AVERROR_INVALIDDATA;
+@@ -160,26 +214,36 @@ static int mpegh3dadec_decode_frame(AVCodecContext *avctx, AVFrame *frame,
+                                   s->decoder_buffer_size,
+                                   &out_info);
+     if (err == MPEGH_DEC_FEED_DATA) {
+-        // no frames to produce at the moment
+-        return avpkt->size;
++        have_new = 0;
+     } else if (err) {
+         av_log(avctx, AV_LOG_ERROR, "mpeghdecoder_getSamples() failed: %x\n",
+                err);
+         return AVERROR_UNKNOWN;
++    } else {
++        have_new = 1;
++        new_samples = out_info.numSamplesPerChannel;
+     }
+ 
+-    frame->nb_samples  = out_info.numSamplesPerChannel;
+-    frame->sample_rate = avctx->sample_rate = out_info.sampleRate;
+-    frame->pts = out_info.ticks;
++    if (!have_new && !drained)
++        return avpkt->size;
++
++    total = drained + new_samples;
++    frame->nb_samples  = total;
++    frame->sample_rate = avctx->sample_rate = have_new ? out_info.sampleRate : drained_rate;
++    frame->pts = (drained ? drained_pts : out_info.ticks) - s->pts_offset;
+     frame->time_base.num = 1;
+-    frame->time_base.den = out_info.sampleRate;
++    frame->time_base.den = frame->sample_rate;
+ 
+     if ((ret = ff_get_buffer(avctx, frame, 0)) < 0)
+         return ret;
+ 
+-    memcpy(frame->extended_data[0], s->decoder_buffer,
+-           avctx->ch_layout.nb_channels * frame->nb_samples *
+-           sizeof(*s->decoder_buffer) /* only AV_SAMPLE_FMT_S32 is supported */);
++    if (drained)
++        memcpy(frame->extended_data[0], s->drain_buffer,
++               (size_t)drained * ch * sizeof(*s->drain_buffer));
++    if (have_new)
++        memcpy((int32_t *)frame->extended_data[0] + (size_t)drained * ch,
++               s->decoder_buffer,
++               (size_t)new_samples * ch * sizeof(*s->decoder_buffer));
+ 
+     *got_frame_ptr = 1;
+     return ret = avpkt->size;
+@@ -192,6 +256,11 @@ static av_cold void mpegh3dadec_flush(AVCodecContext *avctx)
+ 
+     err = mpeghdecoder_flush(s->decoder);
+ 
++    /* After a backward seek the old last_pts would clamp every new timestamp,
++     * and the decoder would release no audio until that position is reached. */
++    s->pts_init = 0;
++    s->fake_pts = 0;
++
+     if (err != MPEGH_DEC_OK && err != MPEGH_DEC_FEED_DATA)
+         av_log(avctx, AV_LOG_WARNING, "mpeghdecoder_flush failed: %d\n", err);
+ }

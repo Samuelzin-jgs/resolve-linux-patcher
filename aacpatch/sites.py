@@ -457,3 +457,120 @@ DVD_SIGNATURES = [
         desc="Clip: Enable Deinterlacing follows the clip's flag",
     ),
 ]
+
+
+# --- H.266 / LCEVC / MPEG-H in MP4 (--dtv) ----------------------------------
+#
+# 'vp09' in MP4 already runs on the FFmpeg-backed video decoder, so 'vvc1' is
+# added beside it at each place that lists codecs.  Located-only.
+
+DTV_SIGNATURES = [
+    # lea rcx,[rsp+7]; mov edx,<rows>; mov rdi,r15; mov rsi,r14; call insert ; lea rdi
+    Signature(
+        name="dtv_vmap",
+        pattern="48 8d 4c 24 07 ba ?? 00 00 00 4c 89 ff 4c 89 f6 e8 ?? ?? ?? ?? 48 8d 3d",
+        kind="ref",
+        desc="FFmpeg video decoder: fourcc -> AVCodecID map (r15), rows at r14",
+    ),
+    # mov rdi,r15; mov esi,'mpgv'; mov rdx,r14; mov ecx,0x10; call add; mov rdi,r15; mov esi,'FFV1'
+    Signature(
+        name="dtv_factory",
+        pattern=("4c 89 ff be 76 67 70 6d 4c 89 f2 b9 10 00 00 00 e8 ?? ?? ?? ?? "
+                 "4c 89 ff be 31 56 46 46"),
+        kind="ref",
+        desc="Video decoder registry: FFmpeg factory (r14) for 'mpgv'",
+    ),
+    # new info; BtString("vp09"), BtString("VP9"); info ctor(0x2000,'vp09',0x10,...); add
+    Signature(
+        name="dtv_describe",
+        pattern=("bf ?? ?? 00 00 e8 ?? ?? ?? ?? 48 89 c3 48 8d 35 ?? ?? ?? ?? 48 89 e7 "
+                 "e8 ?? ?? ?? ?? 48 8d 35 ?? ?? ?? ?? 48 8d 7c 24 38 e8 ?? ?? ?? ?? "
+                 "40 b5 01 48 83 ec 08 48 8d 74 24 08 48 8d 54 24 40 48 89 df "
+                 "b9 00 20 00 00 41 b8 39 30 70 76 41 b9 10 00 00 00 6a 00 6a 00 6a 01 "
+                 "6a 02 6a 0d e8 ?? ?? ?? ?? 48 83 c4 30 31 ed 4c 89 e7 48 89 de "
+                 "e8 ?? ?? ?? ?? 48 8d 7c 24 38 e8"),
+        kind="ref",
+        desc="Codec descriptions: 'vp09' in MP4 (registry in r12)",
+    ),
+    # mov al,1; cmp rdi,'m2v0'; jle ..; cmp rdi,'m2v1'; je <ret>
+    Signature(
+        name="dtv_accept",
+        pattern="b0 01 48 81 ff 30 76 32 6d 7e ?? 48 81 ff 31 76 32 6d 74 ??",
+        kind="ref",
+        desc="MP4 reader: accepted inter-frame video codecs",
+    ),
+    # cmp r12d,'vpcC'; je <store>; cmp r12d,'hvcC'; jne
+    Signature(
+        name="dtv_config",
+        pattern="41 81 fc 43 63 70 76 74 ?? 41 81 fc 43 63 76 68 0f 85",
+        kind="ref",
+        desc="MP4 video sample entry: codec configuration boxes",
+    ),
+    # cmp eax,'vp09'; je <known>; jmp <unknown>
+    Signature(
+        name="dtv_entry",
+        pattern="3d 39 30 70 76 0f 84 ?? ?? ?? ?? e9 ?? ?? ?? ?? 4c 8b 74 24 08",
+        kind="ref",
+        desc="MP4 video sample entry: known codecs",
+    ),
+    # cmp r12d,'in32'; je; cmp r12d,'lpcm'; je
+    Signature(
+        name="dtv_dispatch",
+        pattern="41 81 fc 32 33 6e 69 0f 84 ?? ?? ?? ?? 41 81 fc 6d 63 70 6c 0f 84",
+        kind="ref",
+        desc="QuickTime audio dispatch: the branch 'mhm1' takes",
+    ),
+    # push..; sub rsp,0xe0; mov r14,rdi; lea rbx,[rdi+8]; mov rdi,rbx; call getFourcc
+    Signature(
+        name="dtv_probe",
+        pattern="55 41 56 53 48 81 ec e0 00 00 00 49 89 fe 48 8d 5f 08 48 89 df e8 ?? ?? ?? ?? 89 c5 89 c7 e8",
+        kind="ref",
+        desc="MP4 opened: VP9 without vpcC is probed from its first sample",
+    ),
+    # cmp ebp,'hvcC'; je; cmp ebp,'vpcC'; jne <end>; lea r15; mov rdi,r15; call ctor
+    Signature(
+        name="dtv_info",
+        pattern=("81 fd 43 63 76 68 0f 84 ?? ?? ?? ?? 81 fd 43 63 70 76 0f 85 ?? ?? ?? ?? "
+                 "4c 8d 7c 24 68 4c 89 ff e8"),
+        kind="ref",
+        desc="Clip format from the codec configuration box",
+    ),
+    # cmp r12,r15; jne <known>; test al,al; jne <known>; mov [r13+0x1f0],0x26
+    Signature(
+        name="dtv_inter",
+        pattern="4d 39 fc 75 ?? 84 c0 75 ?? 41 c7 85 f0 01 00 00 26 00 00 00",
+        kind="ref",
+        desc="MP4 opened: codec name found in the set of inter-coded ones",
+    ),
+    # mov rdi,[r12+0x78]; lea rsi,[rsp+0xc0]; call avcodec_send_packet; mov r14d,eax; js
+    Signature(
+        name="dtv_packet",
+        pattern=("49 8b 7c 24 78 48 8d b4 24 c0 00 00 00 e8 ?? ?? ?? ?? "
+                 "41 89 c6 85 c0 0f 88"),
+        kind="ref",
+        desc="FFmpeg audio decoder: packet about to be sent",
+    ),
+    # add [r12+0x28],rcx; imul r13d,[rsp+8]; add r14,r13
+    Signature(
+        name="dtv_stts",
+        pattern="49 01 4c 24 28 44 0f af 6c 24 08 4d 01 ee",
+        kind="ref",
+        desc="MP4 stts: start of the next run, a 32-bit product that overflows",
+    ),
+    # mov rcx,[rcx+rdx*8]; test rcx,rcx; je; mov eax,[rcx+0x22c]; ret
+    Signature(
+        name="dtv_channels",
+        pattern="48 8b 0c d1 48 85 c9 74 06 8b 81 2c 02 00 00 c3",
+        kind="ref",
+        desc="MP4: channel count of an audio track",
+    ),
+    # push..; sub rsp,0x48; mov rbx,rdi; mov rax,vtable; add rax,0x10; mov [rdi],rax;
+    # mov [rdi+8],rsi; mov [rdi+0x10],edx
+    Signature(
+        name="dtv_reader",
+        pattern=("55 41 57 41 56 41 55 41 54 53 48 83 ec 48 48 89 fb 48 c7 c0 ?? ?? ?? ?? "
+                 "48 83 c0 10 48 89 07 48 89 77 08 89 57 10 48 89 f7 89 d6 e8"),
+        kind="ref",
+        desc="MP4: constructor of an audio track's packet reader",
+    ),
+]

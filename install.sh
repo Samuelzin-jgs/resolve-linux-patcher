@@ -296,6 +296,15 @@ do_install() {
                   "Sem vigia: depois de atualizar o Resolve, rode este instalador de novo.")"
     fi
 
+    # Per user, so not from a root shell; and it needs KDE's compositor.
+    if [ "$(id -u)" -ne 0 ] && [ "${XDG_SESSION_TYPE:-}" = wayland ] && \
+       [[ "${XDG_CURRENT_DESKTOP:-}" == *KDE* ]] && command -v kwriteconfig6 >/dev/null 2>&1 && \
+       ask_yn "$(t "Show Resolve's viewer in HDR (KDE effect; for a 1920x1080 screen with HDR on)?" \
+                   "Mostrar o visualizador do Resolve em HDR (efeito do KDE; para tela 1920x1080 com HDR ligado)?")" n; then
+        if "$PKG/src/kwin-hdr/setup.sh" install; then ok "$(t "HDR viewer effect installed" "efeito de HDR do visualizador instalado")"
+        else warn "$(t "could not install the HDR viewer effect" "não consegui instalar o efeito de HDR")"; fi
+    fi
+
     printf '\n%s%s%s\n' "$G" "$(t "Done! Open DaVinci Resolve: AAC, Opus and AC-3 audio now play." \
                                   "Pronto! Abra o DaVinci Resolve: áudio AAC, Opus e AC-3 agora toca.")" "$N"
     note "$(t "Undo everything:" "Desfazer tudo:")  $CURRENT/install.sh --uninstall"
@@ -312,6 +321,7 @@ do_uninstall() {
         die "$(t "restore failed" "falha ao restaurar")"
     fi
     remove_units
+    if [ -x "$pkg/src/kwin-hdr/setup.sh" ]; then "$pkg/src/kwin-hdr/setup.sh" remove || true; fi
     if ask_yn "$(t "Also delete the downloaded tool ($PREFIX)?" "Apagar também a ferramenta baixada ($PREFIX)?")" y; then
         # Never rm -rf anything but our own directory.
         case "$PREFIX" in */"$NAME") $SUDO rm -rf -- "$PREFIX"; ok "$(t "removed" "removido") $PREFIX" ;; esac

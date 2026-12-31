@@ -31,7 +31,7 @@ from capstone import Cs, CS_ARCH_X86, CS_MODE_64
 
 from .elfmap import ElfMap
 from .sites import (SIGNATURES, MKV_SIGNATURES, OPUS_SIGNATURES, DVD_SIGNATURES,
-                    cmp_imm_reg)
+                    DTV_SIGNATURES, cmp_imm_reg)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -419,6 +419,101 @@ def dvd_patch_args(d):
             "-P", f"before deint_use_clip_flag(&rax)@{b}"]
 
 
+def resolve_dtv(buf, em):
+    """Locate the H.266 / MPEG-H sites (MP4)."""
+    cs = Cs(CS_ARCH_X86, CS_MODE_64)
+    loc = {s.name.removeprefix("dtv_"): s.locate(buf, em) for s in DTV_SIGNATURES}
+
+    def target(o, want):
+        i = next(cs.disasm(buf[o:o + 8], em.off_to_va(o), count=1), None)
+        if i is None or i.mnemonic != want or not i.op_str.startswith("0x"):
+            raise LookupError(f"dtv: expected {want} at {em.off_to_va(o):#x}")
+        return int(i.op_str, 16)
+
+    def expect_ret(addr):
+        if buf[em.va_to_off(addr)] != 0xc3:
+            raise LookupError(f"dtv: expected ret at {addr:#x}")
+        return addr
+
+    va = em.off_to_va
+    m, f, d = loc["vmap"], loc["factory"], loc["describe"]
+    sw = _sig("qt_fourcc_switch").locate(buf, em)
+    ac3 = _sig("qt_ac3_entry").locate(buf, em)
+    slots = em.plt_slots("dlopen", "dlsym")
+    p, i, g = loc["probe"], loc["info"], loc["inter"]
+    known = em.va_to_off(target(g + 3, "jne"))     # cmp r12,r15; je <error>; <known>
+    if buf[known:known + 5] != bytes.fromhex("4d39fc0f84"):
+        raise LookupError("dtv: unexpected code after the codec name lookup")
+    ctor = em.va_to_off(target(i + 0x20, "call"))   # vpcC parser's; tail-calls info's
+    return dict(
+        vmap_site=va(m + 21), vmap_rows=buf[m + 6], vmap_insert=target(m + 16, "call"),
+        dlopen=slots["dlopen"], dlsym=slots["dlsym"],
+        factory_site=va(f + 21), factory_add=target(f + 16, "call"),
+        desc_site=va(d + 0x72), op_new=target(d + 5, "call"),
+        info_size=int.from_bytes(buf[d + 1:d + 5], "little"),
+        str_ctor=target(d + 0x17, "call"), info_ctor=target(d + 0x5c, "call"),
+        desc_add=target(d + 0x6d, "call"), str_dtor=target(d + 0x77, "call"),
+        accept_site=va(loc["accept"]),
+        accept_ret=expect_ret(target(loc["accept"] + 18, "je")),
+        config_site=va(loc["config"] + 9), config_store=target(loc["config"] + 7, "je"),
+        entry_site=va(loc["entry"]), entry_known=target(loc["entry"] + 5, "je"),
+        # `mov edx,'lpcm'` (--dvd's site) is taken: the `cmp eax` after it
+        aentry_site=va(sw + 11), aentry_join=target(ac3 + 15, "jmp"),
+        dispatch_site=va(loc["dispatch"]),
+        probe_site=va(p), probe_read=target(p + 0x6b, "call"),
+        probe_set=target(p + 0xcf, "call"), probe_pool=target(p + 0x105, "call"),
+        probe_free=target(p + 0x111, "call"),
+        info_site=va(i), info_init=target(ctor + 0x11, "jmp"),
+        info_apply=target(i + 0x48, "call"), info_dtor=target(i + 0x52, "call"),
+        inter_site=va(g), inter_yes=va(known + 9),
+        packet_site=va(loc["packet"]),
+        stts_site=va(loc["stts"] + 5),
+        channels_site=va(loc["channels"] + 9), reader_ctor=va(loc["reader"]),
+    )
+
+
+def dtv_patch_args(d):
+    b, ob = TRAMPOLINE_BIN, OPUS_TRAMPOLINE_BIN
+    return ["-M", f"addr={d['vmap_site']:#x}",
+            "-P", (f"before dtv_video_map(r15,r14,{d['vmap_rows']},{d['vmap_insert']:#x},"
+                   f"{d['dlopen']:#x},{d['dlsym']:#x})@{ob}"),
+            "-M", f"addr={d['factory_site']:#x}",
+            "-P", f"before dtv_factory(r15,r14,{d['factory_add']:#x})@{ob}",
+            "-M", f"addr={d['desc_site']:#x}",
+            "-P", (f"before dtv_describe(r12,{d['op_new']:#x},{d['info_size']:#x},"
+                   f"{d['str_ctor']:#x},{d['info_ctor']:#x},{d['desc_add']:#x},"
+                   f"{d['str_dtor']:#x})@{ob}"),
+            "-M", f"addr={d['accept_site']:#x}",
+            "-P", f"before if dtv_accept(rdi,&rax,{d['accept_ret']:#x})@{ob} goto",
+            "-M", f"addr={d['config_site']:#x}",
+            "-P", f"before if redirect(r12,{0x76766343:#x},{d['config_store']:#x})@{b} goto",
+            "-M", f"addr={d['entry_site']:#x}",
+            "-P", f"before if redirect(rax,{0x76766331:#x},{d['entry_known']:#x})@{b} goto",
+            "-M", f"addr={d['aentry_site']:#x}",
+            "-P", (f"before if dtv_audio_entry(rbx,rax,&rdx,{d['aentry_join']:#x})"
+                   f"@{ob} goto"),
+            "-M", f"addr={d['dispatch_site']:#x}",
+            "-P", (f"before if redirect({d['dispatch_reg']},{0x6d686d31:#x},"
+                   f"{d['dispatch_to']:#x})@{b} goto"),
+            "-M", f"addr={d['probe_site']:#x}",
+            "-P", (f"before dtv_config(rdi,{d['probe_read']:#x},{d['probe_set']:#x},"
+                   f"{d['probe_pool']:#x},{d['probe_free']:#x},{d['dlopen']:#x},"
+                   f"{d['dlsym']:#x},rbx)@{ob}"),
+            "-M", f"addr={d['info_site']:#x}",
+            "-P", (f"before dtv_info(rbx,r14,rbp,{d['info_init']:#x},"
+                   f"{d['info_apply']:#x},{d['info_dtor']:#x})@{ob}"),
+            "-M", f"addr={d['inter_site']:#x}",
+            "-P", f"before if dtv_inter(r13,{d['inter_yes']:#x})@{ob} goto",
+            "-M", f"addr={d['packet_site']:#x}",
+            "-P", (f"before dtv_audio_packet(r12,rsp,{d['dlopen']:#x},"
+                   f"{d['dlsym']:#x})@{ob}"),
+            "-M", f"addr={d['stts_site']:#x}",
+            "-P", f"before stts_run_start(&r14,r13,rsp)@{ob}",
+            "-M", f"addr={d['channels_site']:#x}",
+            "-P", (f"before dtv_audio_channels(rcx,rdi,rsi,{d['reader_ctor']:#x},"
+                   f"{d['dlopen']:#x},{d['dlsym']:#x})@{ob}")]
+
+
 def opus_patch_args(o):
     """e9tool -M/-P clauses for Opus in Matroska.  Each trampoline returns 0
     unless the track is Opus, so the original instruction runs otherwise."""
@@ -451,7 +546,8 @@ def opus_patch_args(o):
 
 
 def build_patch_args(a, mkv_addrs=None, probe_addr=None, mkv=False,
-                     probe_tag=1, probe_reg="r15", qt_ac3=False, dvd=False):
+                     probe_tag=1, probe_reg="r15", qt_ac3=False, dvd=False,
+                     dtv=False):
     """The e9tool -M/-P argument list for the additive patches."""
     b = TRAMPOLINE_BIN
 
@@ -486,7 +582,8 @@ def build_patch_args(a, mkv_addrs=None, probe_addr=None, mkv=False,
         "-M", f"addr={a['b_site']:#x}",
         "-P", R("rdi", AAC_CODEC_ID, a["copy"]),
         "-M", f"addr={a['after_call']:#x}",
-        "-P", f"before build5(rbx,{a['insert']:#x})@{b}",
+        "-P", (f"before dtv_audio_map(rbx,{a['insert']:#x})@{OPUS_TRAMPOLINE_BIN}"
+               if dtv else f"before build5(rbx,{a['insert']:#x})@{b}"),
         # gate4: esds->ASC in-place at the extradata COPY (replaces aacfix.so shim)
         "-M", f"addr={a['copy']:#x}",
         "-P", f"before aac_esds_fix(rsp)@{b}",
@@ -510,7 +607,7 @@ def build_patch_args(a, mkv_addrs=None, probe_addr=None, mkv=False,
 
 
 def apply(src, out, probe_addr=None, mkv=False, probe_tag=1, probe_reg="r15",
-          opus=False, ac3=False, dvd=False):
+          opus=False, ac3=False, dvd=False, dtv=False):
     buf = open(src, "rb").read()
     em = ElfMap(src)
     a = resolve_addresses(buf, em)                 # raises if a site is missing
@@ -520,7 +617,8 @@ def apply(src, out, probe_addr=None, mkv=False, probe_tag=1, probe_reg="r15",
     if probe_addr is not None:
         _e9compile(PROBE_SRC, PROBE_BIN)
     patch_args = build_patch_args(a, mkv_addrs, probe_addr, mkv,
-                                  probe_tag, probe_reg, qt_ac3=ac3, dvd=dvd)
+                                  probe_tag, probe_reg, qt_ac3=ac3, dvd=dvd,
+                                  dtv=dtv)
     if opus:
         if not os.path.isfile(OPUS_TRAMPOLINE_BIN):
             raise FileNotFoundError(f"Opus trampoline not found: {OPUS_TRAMPOLINE_BIN}")
@@ -530,6 +628,11 @@ def apply(src, out, probe_addr=None, mkv=False, probe_tag=1, probe_reg="r15",
         dvd_addrs = resolve_dvd(buf, em)
         patch_args += dvd_patch_args(dvd_addrs)
         a = dict(a, **{"dvd_" + k: v for k, v in dvd_addrs.items()})
+    if dtv:
+        dtv_addrs = resolve_dtv(buf, em)
+        dtv_addrs.update(dispatch_reg=a["g1_reg"], dispatch_to=a["g1_target"])
+        patch_args += dtv_patch_args(dtv_addrs)
+        a = dict(a, **{"dtv_" + k: v for k, v in dtv_addrs.items()})
     if ac3 and mkv:
         if not os.path.isfile(OPUS_TRAMPOLINE_BIN):
             raise FileNotFoundError(f"MKV trampoline not found: {OPUS_TRAMPOLINE_BIN}")
@@ -580,6 +683,9 @@ def main(argv):
                     help="also fix DVD codecs: MPEG-1/2 Layer I/II audio "
                          "('.mp2'/'.mp1', read as PCM noise) in MP4/MOV; with "
                          "--mkv also A_MPEG/L2 audio and V_MPEG2 video")
+    ap.add_argument("--dtv", action="store_true",
+                    help="also H.266/VVC (with LCEVC) video and MPEG-H 3D Audio "
+                         "in MP4, decoded by libs/dtv/lib/librlp_dtv.so (needs --ac3)")
     ap.add_argument("--resolve-only", action="store_true",
                     help="locate and print every address, patch nothing")
     ap.add_argument("--mkv", action="store_true",
@@ -589,6 +695,8 @@ def main(argv):
 
     if args.opus and not args.mkv:
         ap.error("--opus needs --mkv")
+    if args.dtv and not args.ac3:
+        ap.error("--dtv needs --ac3")
     if args.resolve_only:
         buf = open(args.binary, "rb").read()
         em = ElfMap(args.binary)
@@ -596,7 +704,8 @@ def main(argv):
                         ("mkv", resolve_mkv(buf, em) if args.mkv else {}),
                         ("opus", resolve_opus(buf, em) if args.opus else {}),
                         ("dvd", resolve_dvd(buf, em)
-                         if args.dvd and args.mkv else {})):
+                         if args.dvd and args.mkv else {}),
+                        ("dtv", resolve_dtv(buf, em) if args.dtv else {})):
             for k, v in d.items():
                 shown = f"{v:#x}" if isinstance(v, int) else f"{v}"
                 print(f"  {name:9} {k:14} {shown}")
@@ -605,7 +714,8 @@ def main(argv):
         a, cmd, res = apply(args.binary, args.out,
                             probe_addr=args.probe_mkv, mkv=args.mkv,
                             probe_tag=args.probe_tag, probe_reg=args.probe_reg,
-                            opus=args.opus, ac3=args.ac3, dvd=args.dvd)
+                            opus=args.opus, ac3=args.ac3, dvd=args.dvd,
+                            dtv=args.dtv)
     except Exception as e:
         # locate/parse failure -> unknown/unsupported build (or bad input).
         # Refuse cleanly: never emit a partially-patched binary.

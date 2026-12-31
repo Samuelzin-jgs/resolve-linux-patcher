@@ -492,3 +492,180 @@ void deint_use_clip_flag(long *rax)
 {
     *rax &= ~0xffL;
 }
+
+/* --- H.266/VVC, LCEVC and MPEG-H 3D Audio in MP4 (--dtv) ----------------- */
+/*
+ * Resolve has no notion of these codecs, but its FFmpeg-backed decoders take any
+ * codec their fourcc -> AVCodecID maps list.  The functions below add the rows
+ * and registrations; librlp_dtv.so (src/dtvdec) does the decoding.
+ */
+#define FCC_VVC1 0x76766331u
+#define FCC_MHM1 0x6d686d31u
+struct fcc_row { unsigned int fourcc, codec_id; };
+#define DTV_LIB "$ORIGIN/../libs/dtv/lib/librlp_dtv.so"
+typedef void (*fcc_insert_t)(void *map, const void *table, long count);
+
+/* The FFmpeg video map, once at startup: load the library and, only if it took
+ * over the avcodec_* calls, rebuild the map with 'vvc1'. */
+__attribute__((force_align_arg_pointer))
+void dtv_video_map(void *map, const struct fcc_row *table, long count,
+                   void *insert, void **dlopen_slot, void **dlsym_slot)
+{
+    struct fcc_row rows[160];
+    long i;
+    void *h = ((void *(*)(const char *, int))*dlopen_slot)
+              (DTV_LIB, 2 /* RTLD_NOW */);
+    int (*init)(void) = h ? ((int (*(*)(void *, const char *))(void))*dlsym_slot)
+                            (h, "rlp_dtv_init") : 0;
+    if (!init || !init() || count >= 160) return;
+    for (i = 0; i < count; i++) rows[i] = table[i];
+    rows[count].fourcc = FCC_VVC1;
+    rows[count].codec_id = 196;                        /* AV_CODEC_ID_VVC */
+    ((fcc_insert_t)insert)(map, rows, count + 1);
+}
+
+/* The FFmpeg audio map: build5's rows plus MPEG-H (AV_CODEC_ID_MPEGH_3D_AUDIO). */
+__attribute__((force_align_arg_pointer))
+void dtv_audio_map(void *map, void *insert)
+{
+    static const struct fcc_row rows[] = {
+        { 0x616c6163u, 0x15010u }, { 0x666c6163u, 0x1500cu },
+        { 0x2e6d7033u, 0x15001u }, { 0x61632d33u, 0x15003u },
+        { 0x61616320u, 0x15002u }, { FCC_MHM1, 86107 },
+    };
+    ((fcc_insert_t)insert)(map, rows, sizeof(rows) / sizeof(rows[0]));
+}
+
+/* The decoder registry: 'vvc1' -> the FFmpeg decoder's factory. */
+__attribute__((force_align_arg_pointer))
+void dtv_factory(void *reg, void *factory, void *add)
+{
+    ((void (*)(void *, unsigned, void *, unsigned))add)(reg, FCC_VVC1, factory, 0x10);
+}
+
+/* The codec descriptions: what 'vp09' in MP4 gets just before this site. */
+__attribute__((force_align_arg_pointer))
+void dtv_describe(void *reg, void *op_new, long size, void *str_ctor,
+                  void *info_ctor, void *add, void *str_dtor)
+{
+    long key[16], name[16];                            /* BtString: 0x38 bytes */
+    void *info = ((void *(*)(long))op_new)(size);
+    ((void (*)(void *, const char *))str_ctor)(key, "vvc1");
+    ((void (*)(void *, const char *))str_ctor)(name, "H.266");
+    ((void (*)(void *, void *, void *, unsigned, unsigned, unsigned,
+               long, long, long, long, long))info_ctor)
+        (info, key, name, 0x2000, FCC_VVC1, 0x10, 0xd, 2, 1, 0, 0);
+    ((void (*)(void *, void *))add)(reg, info);
+    ((void (*)(void *))str_dtor)(name);
+    ((void (*)(void *))str_dtor)(key);
+}
+
+/* "Is this a video codec we read from MP4?" -- answer yes for 'vvc1'. */
+void *dtv_accept(long fourcc, long *rax, void *ret)
+{
+    if ((unsigned int)fourcc != FCC_VVC1) return (void *)0;
+    *rax = 1;
+    return ret;
+}
+
+/* Audio sample entry: float samples like '.mp3' (qt_ac3_track), and stereo --
+ * MPEG-H leaves the entry's channel count at 0; dtv_audio_channels finds it. */
+void *dtv_audio_entry(long rbx, long rax, long *rdx, void *join)
+{
+    unsigned int f = (unsigned int)rax;
+    if (f != FCC_MHM1) return (void *)0;
+    *(unsigned int *)(rbx + 0x218) = f;
+    *(unsigned int *)(rbx + 0x22c) = 2;
+    *(unsigned int *)(rbx + 0x224) = 1024;      /* samples per packet; 1 = PCM */
+    qt_ac3_track(rbx);
+    *rdx = f;
+    return join;
+}
+
+/* Asked for the channel count of audio track `index`: MPEG-H has it only in the
+ * stream, so read the first packet with Resolve's own reader (`ctor`). */
+__attribute__((force_align_arg_pointer))
+void dtv_audio_channels(char *entry, void *movie, long index,
+                        void (*ctor)(void *, void *, int),
+                        void **dlopen_slot, void **dlsym_slot)
+{
+    void *h, *src[32] = { 0 };
+    int n, (*fn)(void *);
+    if (*(unsigned int *)(entry + 0x218) != FCC_MHM1 ||
+        *(unsigned int *)(entry + 0x22c) != 2) return;      /* found before */
+    *(unsigned int *)(entry + 0x22c) = 3;                   /* `ctor` asks too */
+    ctor(src, movie, (int)index);
+    h = ((void *(*)(const char *, int))*dlopen_slot)(DTV_LIB, 2);
+    fn = h ? ((void *(*)(void *, const char *))*dlsym_slot)(h, "rlp_dtv_channels") : 0;
+    n = fn ? fn(src) : 2;
+    *(unsigned int *)(entry + 0x22c) = n;
+    /* Resolve's format enum (5.1, 5.1.4, 7.1.4): unset, each channel becomes a mono track. */
+    if (n == 6 || n == 10 || n == 12)
+        *(unsigned int *)(entry + 0x23c) = n == 6 ? 3 : n == 10 ? 0xc : 0xe;
+    (*(void (***)(void *))src)[0](src);
+}
+
+/* About to send audio packet `index` (loop variable at rsp+0x68) of the reader at
+ * this+8 to the codec at this+0x78. */
+__attribute__((force_align_arg_pointer))
+void dtv_audio_packet(char *self, char *rsp, void **dlopen_slot, void **dlsym_slot)
+{
+    void *h, (*fn)(void *, void *, long);
+    if (*(unsigned int *)(self + 0x30) != FCC_MHM1) return;
+    h = ((void *(*)(const char *, int))*dlopen_slot)(DTV_LIB, 2);
+    fn = h ? ((void *(*)(void *, const char *))*dlsym_slot)(h, "rlp_dtv_audio") : 0;
+    if (fn) fn(*(void **)(self + 0x78), *(void **)(self + 8), *(long *)(rsp + 0x68));
+}
+
+/* MP4 stts: Resolve adds count * delta (at rsp+8) to the start of the next run
+ * in 32 bits, so past 2^32 ticks every frame is off the grid: Media Offline.
+ * Add the half it drops. */
+void stts_run_start(unsigned long *start, unsigned int count, const char *rsp)
+{
+    unsigned long n = (unsigned long)count * *(const unsigned int *)(rsp + 8);
+    *start += n >> 32 << 32;
+}
+
+/* MP4 opened: is this codec in the set of those with inter-coded pictures? */
+void *dtv_inter(char *reader, void *yes)
+{
+    return *(unsigned int *)(reader + 0x29c) == FCC_VVC1 ? yes : (void *)0;
+}
+
+/* MP4 opened: let librlp_dtv find the clip's real format (rlp_dtv_config). */
+__attribute__((force_align_arg_pointer))
+void dtv_config(void *reader, void *read_sample, void *set_config, void *pool,
+                void *pool_free, void **dlopen_slot, void **dlsym_slot, char *file)
+{
+    void *h, (*fn)(void *, void *, void *, void *, void *);
+    char *entry = *(char **)((char *)reader + 0x18);
+    if (!entry || *(unsigned int *)(entry + 8) != FCC_VVC1) return;
+    h = ((void *(*)(const char *, int))*dlopen_slot)(DTV_LIB, 2);
+    fn = h ? ((void *(*)(void *, const char *))*dlsym_slot)(h, "rlp_dtv_config") : 0;
+    if (!fn) return;
+    fn(reader, read_sample, set_config, pool, pool_free);
+    /* `file` copied the sample entry's size before this; frame buffers use it. */
+    *(int *)(file + 0x270) = *(short *)(entry + 0x210);
+    *(int *)(file + 0x274) = *(short *)(entry + 0x212);
+}
+
+/* Clip format from the codec configuration: what 'vpcC' gets just after this
+ * site, from the values rlp_dtv_config left at the end of the box. */
+__attribute__((force_align_arg_pointer))
+void dtv_info(void *clip, const unsigned char **config, long tag,
+              void *info_ctor, void *apply, void *info_dtor)
+{
+    long info[32];
+    char *i = (char *)info;
+    const unsigned char *t = config[1] - 24;
+    if ((unsigned int)tag != 0x76766343u || t <= config[0] ||
+        *(const long *)t != 0x0031767464504c52L /* "RLPdtv1" */) return;
+    ((void (*)(void *))info_ctor)(i);
+    *(unsigned short *)(i + 0x10) = *(const unsigned short *)(t + 8);
+    *(unsigned short *)(i + 0x12) = *(const unsigned short *)(t + 10);
+    i[0x48] = t[12];
+    *(unsigned short *)(i + 0x50) = *(const unsigned short *)(t + 14);
+    i[0x6c] = t[16]; i[0x6d] = t[17]; i[0x6e] = t[18];
+    ((void (*)(void *, void *))apply)(clip, i);
+    ((void (*)(void *))info_dtor)(i);
+}

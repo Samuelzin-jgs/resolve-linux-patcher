@@ -1,0 +1,14 @@
+{
+    "KPackageStructure": "KWin/Effect",
+    "KPlugin": {
+        "Category": "Appearance",
+        "Description": "Shows the viewer of DaVinci Resolve (PQ, Rec.2020) as real HDR",
+        "EnabledByDefault": false,
+        "Id": "rlp_resolve_hdr",
+        "License": "MIT",
+        "Name": "DaVinci Resolve HDR viewer"
+    },
+    "X-KDE-Ordering": 90,
+    "X-Plasma-API": "javascript",
+    "X-Plasma-MainScript": "code/main.js"
+}

@@ -17,6 +17,7 @@ Based on [josephg/resolve-aacfix] (AAC for MP4/MOV/MKV), extended to **Resolve
 | MP3 in `.mkv` | +23 ms late | in sync (Matroska `CodecDelay` honoured) |
 | **MPEG-1/2 audio (MP2, DVD)** in `.mov` / `.mp4` | "Linear PCM" noise | plays, in sync |
 | **MPEG-1/2 audio (MP2, DVD)** in `.mkv` | not imported | plays, in sync |
+| **H.266/VVC**, **LCEVC**, **MPEG-H 3D Audio** in `.mp4` | not imported / silent | plays, after [building one library](#h266-lcevc-and-mpeg-h-experimental) |
 
 Export:
 
@@ -120,7 +121,7 @@ Please read these before installing.
 - **MP3 in MKV:** synced, but the first ~23 ms of the clip are the encoder's
   priming silence.
 - To leave a part out: `./aac-patch-tree --no-opus` / `--no-ac3` / `--no-dvd` /
-  `--no-webm`.
+  `--no-webm` / `--no-dtv`.
 - **WebM export:** Format → WebM, Codec → VP9 (constant quality or target bit
   rate, speed 0–8), audio → Opus (32–510 kb/s). 8-bit 4:2:0, Opus mono or stereo
   at 48 kHz only. VP9 is offered only in WebM: Resolve's own MP4/MOV writers leave
@@ -144,6 +145,40 @@ Please read these before installing.
 - **No warranty.** This modifies a large proprietary binary in place. It keeps a
   verified backup and refuses to restore a corrupt one, but you should be able to
   reinstall Resolve if you need to.
+
+## H.266, LCEVC and MPEG-H (experimental)
+
+For Brazil's DTV+ (TV 3.0) recordings and similar MP4 files: VVC video, the LCEVC
+enhancement layer (1080p base to 2160p 10-bit PQ, applied on the GPU through
+Vulkan) and MPEG-H 3D Audio. Only tested on 21.2.1, with two such recordings.
+
+Releases do not include the decoder library, because Fraunhofer's MPEG-H decoder
+cannot be redistributed in an FFmpeg build. Build it once, on the machine that
+will use it (needs git, cmake, make, gcc, g++, nasm and pkg-config), then install again:
+
+```sh
+scripts/dev-setup.sh dtv      # writes prebuilt/dtv/lib
+sudo ./aac-fix install
+```
+
+- MPEG-H 5.1.4 imports as **one** 5.1.4 track; 5.1 and 7.1.4 are mapped the same
+  way but have not been tested. The channel count is read from the start of the
+  file, so a programme that later switches to stereo stays 5.1.4 with the other
+  channels silent. A clip imported before this keeps its old mapping: remove it
+  from the media pool and import it again.
+- `RLP_LCEVC=vulkan|cpu|off` picks how LCEVC is applied, and `RLP_DTV_LOG=file`
+  writes a log.
+
+**New HDR project.** *Workspace > Scripts > New HDR MPEG-H project* creates a
+2160p59.94 Rec.2020 PQ (1000 nit) project whose timeline track and bus are MPEG-H
+5.1+4H, and turns on Rec.709 as the CIE scope's additional gamut. That last one is
+part of Resolve's UI layout, so it applies to every project.
+
+**HDR viewer on KDE.** Resolve's viewer is SDR on Linux. `src/kwin-hdr/setup.sh
+install` (offered by `install.sh`) adds a KWin effect that shows it in real HDR.
+It finds the viewer by position, so it works only with Resolve maximized on a
+1920x1080 screen at 100 % scale, in the default layout of the Cut, Edit, Color and
+Deliver pages. `setup.sh remove` takes it out.
 
 ## VapourSynth effects (experimental)
 

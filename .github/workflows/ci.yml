@@ -21,6 +21,7 @@ jobs:
             tools/make-testdata.sh tools/cov-run \
             tools/run-resolve-gdb tools/run-resolve-trace \
             src/ffmpeg/build-ffmpeg.sh src/vp9plugin/build-plugin.sh \
+            src/dtvdec/build-dtv.sh src/kwin-hdr/setup.sh \
             tools/sync/make-clips.sh
 
       - uses: actions/setup-python@v5

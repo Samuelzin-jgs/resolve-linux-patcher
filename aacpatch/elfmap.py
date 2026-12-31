@@ -52,6 +52,21 @@ class ElfMap:
         return [(fo, sz, va) for fo, va, sz, fl in self.segs
                 if not (fl & PF_X) and not (fl & PF_W)]
 
+    def plt_slots(self, *names):
+        """{name: address of its PLT GOT slot} for imported functions."""
+        with open(self.path, "rb") as f:
+            elf = ELFFile(f)
+            dyn = next(s for s in elf.iter_segments() if s["p_type"] == "PT_DYNAMIC")
+            syms = list(dyn.iter_symbols())
+            want = {i: s.name for i, s in enumerate(syms) if s.name in names}
+            out = {want[r["r_info_sym"]]: r["r_offset"]
+                   for r in dyn.get_relocation_tables()["JMPREL"].iter_relocations()
+                   if r["r_info_sym"] in want}
+        for n in names:
+            if n not in out:
+                raise LookupError(f"no PLT slot for {n}")
+        return out
+
     def describe(self):
         out = []
         for fo, va, sz, fl in self.segs:
