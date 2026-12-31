@@ -29,7 +29,7 @@ def lib(tmp_path_factory):
 def test_format_row(lib, exts, added):
     text = [(ctypes.c_uint * len(e))(*map(ord, e)) for e in exts]
     rows = (Row * len(exts))(*(Row(ctypes.addressof(t), len(e), 0x2000 + i)
-                               for i, (e, t) in enumerate(zip(exts, text))))
+                               for i, (e, t) in enumerate(zip(exts, text, strict=True))))
     got = []
 
     @ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.POINTER(Row), ctypes.c_void_p)
