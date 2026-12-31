@@ -200,8 +200,10 @@ jobs:
           # must not look like a finished release.
           prerelease: ${{ contains(github.ref_name, '-') }}
           body: |
-            AAC, Opus, AC-3 and DVD (MPEG-1/2 audio) import, plus WebM (VP9 + Opus)
-            export, for DaVinci Resolve Studio 21 on Linux.
+            AAC, Opus, AC-3, DVD (MPEG-1/2 audio) and SVG import, plus WebM
+            (VP9 + Opus) export, for DaVinci Resolve Studio 21 on Linux. H.266/VVC,
+            LCEVC and MPEG-H (experimental) need one library built on your machine:
+            see the README.
 
             **Install** (close Resolve first):
 

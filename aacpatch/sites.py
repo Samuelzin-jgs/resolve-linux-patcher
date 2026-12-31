@@ -575,3 +575,37 @@ DTV_SIGNATURES = [
         desc="MP4: constructor of an audio track's packet reader",
     ),
 ]
+
+
+# --- SVG (--svg) -------------------------------------------------------------
+#
+# '.svg' becomes an extension of the WebP format, drawn as one when it is opened.
+
+SVG_SIGNATURES = [
+    # mov edx,<size>; mov rdi,r14; call memcpy; lea rdi,<map>; mov edx,<rows>;
+    # mov rsi,r14; call <map from rows>; lea rdi,<dtor>; lea rsi,<map>; lea rdx; call atexit
+    Signature(
+        name="svg_format",
+        pattern=("ba d8 09 00 00 4c 89 f7 e8 ?? ?? ?? ?? 48 8d 3d ?? ?? ?? ?? "
+                 "ba 69 00 00 00 4c 89 f6 e8 ?? ?? ?? ?? 48 8d 3d ?? ?? ?? ?? 48 8d 35"),
+        kind="ref",
+        desc="Extension -> format map, just built from the rows at r14",
+    ),
+    # push..; sub rsp,0x898; mov ebx,esi; mov r13,rdi; movzx eax,[guard]; test al,al; je
+    Signature(
+        name="svg_media",
+        pattern=("55 41 57 41 56 41 55 41 54 53 48 81 ec 98 08 00 00 89 f3 49 89 fd "
+                 "0f b6 05 ?? ?? ?? ?? 84 c0 0f 84"),
+        kind="ref",
+        desc="Is this file name (std::string in rdi) a media file?",
+    ),
+    # mov rcx,[rsp]; lea rbx,[rcx+0x48]; mov rax,[rcx+0x30]; mov [rcx+0x48],rax;
+    # mov [rcx+0x50],rbp; mov rdi,rbx; xor esi,esi; xor edx,edx; mov ecx,0x107
+    Signature(
+        name="svg_draw",
+        pattern=("48 8b 0c 24 48 8d 59 48 48 8b 41 30 48 89 41 48 48 89 69 50 "
+                 "48 89 df 31 f6 31 d2 b9 07 01 00 00 e8"),
+        kind="ref",
+        desc="WebP reader: whole file in memory, about to be parsed",
+    ),
+]

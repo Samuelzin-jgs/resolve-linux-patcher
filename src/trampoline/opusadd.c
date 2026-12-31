@@ -669,3 +669,161 @@ void dtv_info(void *clip, const unsigned char **config, long tag,
     ((void (*)(void *, void *))apply)(clip, i);
     ((void (*)(void *))info_dtor)(i);
 }
+
+/* --- SVG (--svg) ---------------------------------------------------------- */
+/*
+ * Resolve reads WebP stills with alpha, so .svg is one more extension of that
+ * format, and the reader gets a lossless WebP drawn from the SVG.
+ */
+#define SVG_SIZE 3840                                  /* longest side, pixels */
+#define SVG_STR_(x) #x
+#define SVG_STR(x) SVG_STR_(x)
+
+/* The extension table was just loaded into `map` from these rows: add "svg", with
+ * the format of "webp". */
+struct ext_row { const unsigned int *ext; long len; unsigned int format; };
+
+__attribute__((force_align_arg_pointer))
+void svg_format(void *map, const struct ext_row *rows, long count, void *insert)
+{
+    static const unsigned int svg[] = { 's', 'v', 'g' };
+    struct ext_row row = { svg, 3, 0 };
+    const unsigned int *e;
+    long i;
+    for (i = 0; i < count && !row.format; i++) {
+        e = rows[i].ext;
+        if (rows[i].len == 4 && e[0] == 'w' && e[1] == 'e' && e[2] == 'b' && e[3] == 'p')
+            row.format = rows[i].format;
+    }
+    if (row.format) ((void (*)(void *, void *, void *))insert)(map, &row, &row);
+}
+
+/* "Is this a media file?": `name` is a libc++ std::string. */
+void svg_media(const unsigned char **name)
+{
+    static const unsigned char webp[24] = { 5 << 1, '.', 'w', 'e', 'b', 'p' };
+    const unsigned char *f = *name;
+    long n = *f & 1 ? *(const long *)(f + 8) : *f >> 1;
+    const char *s = *f & 1 ? *(const char **)(f + 16) : (const char *)f + 1;
+    if (n >= 4 && s[n - 4] == '.' && (s[n - 3] | 32) == 's' &&
+        (s[n - 2] | 32) == 'v' && (s[n - 1] | 32) == 'g') *name = webp;
+}
+
+typedef void *(*dlsym_t)(void *, const char *);
+#define FN(ret, name, ...) ((ret (*)(__VA_ARGS__))sym(0 /* RTLD_DEFAULT */, name))
+
+/* Draw with librsvg's rsvg-convert, as a PNG, into the QImage at `img`.  A child
+ * process: the system's librsvg needs a newer GLib than the one Resolve loads. */
+static void svg_rsvg(dlsym_t sym, const void *svg, long size, void *img)
+{
+    char *argv[] = { "env", "-u", "LD_LIBRARY_PATH", "-u", "LD_PRELOAD",
+                     "rsvg-convert", "-a", "-w", SVG_STR(SVG_SIZE), "-h",
+                     SVG_STR(SVG_SIZE), 0 };
+    long act[32];                                  /* posix_spawn_file_actions_t */
+    int pid = 0, st, in = FN(int, "memfd_create", const char *, unsigned)("svg", 1),
+        out = FN(int, "memfd_create", const char *, unsigned)("png", 1);
+    long n;
+    void *png;
+    if (in >= 0 && out >= 0 &&
+        FN(long, "write", int, const void *, long)(in, svg, size) == size) {
+        FN(long, "lseek", int, long, int)(in, 0, 0);
+        FN(int, "posix_spawn_file_actions_init", void *)(act);
+        FN(int, "posix_spawn_file_actions_adddup2", void *, int, int)(act, in, 0);
+        FN(int, "posix_spawn_file_actions_adddup2", void *, int, int)(act, out, 1);
+        if (!FN(int, "posix_spawnp", int *, const char *, void *, void *, char **,
+                char **)(&pid, "env", act, 0, argv, *(char ***)sym(0, "environ")))
+            while (FN(int, "waitpid", int, int *, int)(pid, &st, 0) < 0 &&
+                   *FN(int *, "__errno_location", void)() == 4 /* EINTR */) ;
+        FN(int, "posix_spawn_file_actions_destroy", void *)(act);
+        n = FN(long, "lseek", int, long, int)(out, 0, 2);
+        png = n > 0 ? FN(void *, "mmap", void *, long, int, int, int, long)
+                        (0, n, 1, 2, out, 0) : (void *)-1;
+        if (png != (void *)-1) {
+            FN(void, "_ZN6QImageD1Ev", void *)(img);
+            FN(void, "_ZN6QImage8fromDataEPKhiPKc", void *, void *, int, const char *)
+                (img, png, n, "PNG");
+            FN(int, "munmap", void *, long)(png, n);
+        }
+    }
+    if (in >= 0) FN(int, "close", int)(in);
+    if (out >= 0) FN(int, "close", int)(out);
+}
+
+/* No rsvg-convert: Resolve's own Qt, which only knows SVG Tiny (no clip paths,
+ * masks or filters). */
+static void svg_qt(dlsym_t sym, const void *svg, long size, void *img)
+{
+    int *bytes[1];                                     /* QByteArray: refcount first */
+    long r[8], painter[4], w, h, m;
+    FN(void, "_ZN10QByteArrayC1EPKci", void *, const void *, int)(bytes, svg, size);
+    FN(void, "_ZN12QSvgRendererC1ERK10QByteArrayP7QObject", void *, void *, void *)
+        (r, bytes, 0);
+    m = FN(long, "_ZNK12QSvgRenderer11defaultSizeEv", void *)(r);
+    w = (int)m; h = m >> 32;
+    if (FN(char, "_ZNK12QSvgRenderer7isValidEv", void *)(r) && w > 0 && h > 0) {
+        m = w > h ? w : h;
+        w = w * SVG_SIZE / m; h = h * SVG_SIZE / m;
+        FN(void, "_ZN6QImageD1Ev", void *)(img);
+        FN(void, "_ZN6QImageC1EiiNS_6FormatE", void *, int, int, int)
+            (img, w ? w : 1, h ? h : 1, 5 /* Format_ARGB32 */);
+        FN(void, "_ZN6QImage4fillEj", void *, unsigned)(img, 0);
+        FN(void, "_ZN8QPainterC1EP12QPaintDevice", void *, void *)(painter, img);
+        FN(void, "_ZN12QSvgRenderer6renderEP8QPainter", void *, void *)(r, painter);
+        FN(void, "_ZN8QPainterD1Ev", void *)(painter);
+    }
+    FN(void, "_ZN12QSvgRendererD1Ev", void *)(r);
+    if (!--*bytes[0])
+        FN(void, "_ZN10QArrayData10deallocateEPS_mm", void *, long, long)(bytes[0], 1, 8);
+}
+
+/* QImage -> lossless WebP in `out` (WebPMemoryWriter: data, size).  The advanced API
+ * for its level 0: the simple call takes 3 s on a detailed drawing, this 0.2 s. */
+static void svg_webp(dlsym_t sym, void *img, long *out)
+{
+    long config[32], pic[64];                      /* WebPConfig 116, WebPPicture 256 bytes */
+    int stride = FN(int, "_ZNK6QImage12bytesPerLineEv", void *)(img);
+    /* its float argument, unset here, is the quality the preset replaces */
+    FN(int, "WebPConfigInitInternal", void *, int, int)(config, 0, 0x0200);
+    FN(int, "WebPConfigLosslessPreset", void *, int)(config, 0);
+    FN(int, "WebPPictureInitInternal", void *, int)(pic, 0x0200);
+    ((int *)pic)[0] = 1;                                                /* use_argb */
+    ((int *)pic)[2] = FN(int, "_ZNK6QImage5widthEv", void *)(img);
+    ((int *)pic)[3] = FN(int, "_ZNK6QImage6heightEv", void *)(img);
+    pic[12] = (long)sym(0, "WebPMemoryWrite");
+    pic[13] = (long)out;                                          /* writer, custom_ptr */
+    FN(void, "WebPMemoryWriterInit", void *)(out);
+    if (!FN(int, "WebPPictureImportBGRA", void *, const void *, int)
+            (pic, FN(void *, "_ZNK6QImage9constBitsEv", void *)(img), stride) ||
+        !FN(int, "WebPEncode", void *, void *)(config, pic))
+        out[1] = 0;
+    FN(void, "WebPPictureFree", void *)(pic);
+}
+
+/* The WebP reader is about to parse the {pointer, size} at `data`; the vector that
+ * owns the file is just before it.  Not RIFF: put a drawing of the SVG there. */
+__attribute__((force_align_arg_pointer))
+void svg_draw(long *data, void *(**op_new)(long), void **dlsym_slot,
+              void (**op_delete)(void *, long))
+{
+    dlsym_t sym = (dlsym_t)*dlsym_slot;
+    long *v = data - 3;                                /* v[0..2] vector, v[3..4] data */
+    const unsigned char *s = (const unsigned char *)v[3];
+    unsigned char *p;
+    long webp[4] = { 0 }, img[8], i, n;
+    if (v[4] < 5 || (s[0] == 'R' && s[1] == 'I' && s[2] == 'F' && s[3] == 'F')) return;
+    FN(void, "_ZN6QImageC1Ev", void *)(img);
+    svg_rsvg(sym, s, v[4], img);
+    if (FN(char, "_ZNK6QImage6isNullEv", void *)(img)) svg_qt(sym, s, v[4], img);
+    if (!FN(char, "_ZNK6QImage6isNullEv", void *)(img)) svg_webp(sym, img, webp);
+    n = webp[1];
+    if (n) {
+        p = (*op_new)(n);
+        for (i = 0; i < n; i++) p[i] = ((unsigned char *)webp[0])[i];
+        (*op_delete)((void *)v[0], v[2] - v[0]);
+        v[0] = v[3] = (long)p;
+        v[1] = v[2] = (long)p + n;
+        v[4] = n;
+    }
+    if (webp[0]) FN(void, "WebPFree", void *)((void *)webp[0]);
+    FN(void, "_ZN6QImageD1Ev", void *)(img);
+}

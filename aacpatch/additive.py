@@ -31,7 +31,7 @@ from capstone import Cs, CS_ARCH_X86, CS_MODE_64
 
 from .elfmap import ElfMap
 from .sites import (SIGNATURES, MKV_SIGNATURES, OPUS_SIGNATURES, DVD_SIGNATURES,
-                    DTV_SIGNATURES, cmp_imm_reg)
+                    DTV_SIGNATURES, SVG_SIGNATURES, cmp_imm_reg)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -419,6 +419,36 @@ def dvd_patch_args(d):
             "-P", f"before deint_use_clip_flag(&rax)@{b}"]
 
 
+def resolve_svg(buf, em):
+    """Locate the SVG sites."""
+    loc = {s.name.removeprefix("svg_"): s.locate(buf, em) for s in SVG_SIGNATURES}
+    va, f = em.off_to_va, loc["format"]
+
+    def rel(o):                                    # target of the rel32 at `o`
+        return va(o + 4) + int.from_bytes(buf[o:o + 4], "little", signed=True)
+
+    build = em.va_to_off(rel(f + 29))              # inserts each row: call at +0x39
+    if buf[build + 0x39] != 0xe8:
+        raise LookupError("svg: unexpected code in the extension map's constructor")
+    slots = em.plt_slots("dlsym", "_Znwm", "_ZdlPvm")
+    return dict(format_site=va(f + 33), ext_map=rel(f + 16),
+                ext_rows=int.from_bytes(buf[f + 21:f + 25], "little"),
+                ext_insert=rel(build + 0x3a), media_site=va(loc["media"]),
+                draw_site=va(loc["draw"] + 0x20), dlsym=slots["dlsym"],
+                op_new=slots["_Znwm"], op_delete=slots["_ZdlPvm"])
+
+
+def svg_patch_args(s):
+    ob = OPUS_TRAMPOLINE_BIN
+    return ["-M", f"addr={s['format_site']:#x}",
+            "-P", (f"before svg_format({s['ext_map']:#x},r14,{s['ext_rows']},"
+                   f"{s['ext_insert']:#x})@{ob}"),
+            "-M", f"addr={s['media_site']:#x}", "-P", f"before svg_media(&rdi)@{ob}",
+            "-M", f"addr={s['draw_site']:#x}",
+            "-P", (f"before svg_draw(rbx,{s['op_new']:#x},{s['dlsym']:#x},"
+                   f"{s['op_delete']:#x})@{ob}")]
+
+
 def resolve_dtv(buf, em):
     """Locate the H.266 / MPEG-H sites (MP4)."""
     cs = Cs(CS_ARCH_X86, CS_MODE_64)
@@ -607,7 +637,7 @@ def build_patch_args(a, mkv_addrs=None, probe_addr=None, mkv=False,
 
 
 def apply(src, out, probe_addr=None, mkv=False, probe_tag=1, probe_reg="r15",
-          opus=False, ac3=False, dvd=False, dtv=False):
+          opus=False, ac3=False, dvd=False, dtv=False, svg=False):
     buf = open(src, "rb").read()
     em = ElfMap(src)
     a = resolve_addresses(buf, em)                 # raises if a site is missing
@@ -633,6 +663,10 @@ def apply(src, out, probe_addr=None, mkv=False, probe_tag=1, probe_reg="r15",
         dtv_addrs.update(dispatch_reg=a["g1_reg"], dispatch_to=a["g1_target"])
         patch_args += dtv_patch_args(dtv_addrs)
         a = dict(a, **{"dtv_" + k: v for k, v in dtv_addrs.items()})
+    if svg:
+        svg_addrs = resolve_svg(buf, em)
+        patch_args += svg_patch_args(svg_addrs)
+        a = dict(a, **{"svg_" + k: v for k, v in svg_addrs.items()})
     if ac3 and mkv:
         if not os.path.isfile(OPUS_TRAMPOLINE_BIN):
             raise FileNotFoundError(f"MKV trampoline not found: {OPUS_TRAMPOLINE_BIN}")
@@ -686,6 +720,8 @@ def main(argv):
     ap.add_argument("--dtv", action="store_true",
                     help="also H.266/VVC (with LCEVC) video and MPEG-H 3D Audio "
                          "in MP4, decoded by libs/dtv/lib/librlp_dtv.so (needs --ac3)")
+    ap.add_argument("--svg", action="store_true",
+                    help="also SVG stills, drawn when they are opened")
     ap.add_argument("--resolve-only", action="store_true",
                     help="locate and print every address, patch nothing")
     ap.add_argument("--mkv", action="store_true",
@@ -705,7 +741,8 @@ def main(argv):
                         ("opus", resolve_opus(buf, em) if args.opus else {}),
                         ("dvd", resolve_dvd(buf, em)
                          if args.dvd and args.mkv else {}),
-                        ("dtv", resolve_dtv(buf, em) if args.dtv else {})):
+                        ("dtv", resolve_dtv(buf, em) if args.dtv else {}),
+                        ("svg", resolve_svg(buf, em) if args.svg else {})):
             for k, v in d.items():
                 shown = f"{v:#x}" if isinstance(v, int) else f"{v}"
                 print(f"  {name:9} {k:14} {shown}")
@@ -715,7 +752,7 @@ def main(argv):
                             probe_addr=args.probe_mkv, mkv=args.mkv,
                             probe_tag=args.probe_tag, probe_reg=args.probe_reg,
                             opus=args.opus, ac3=args.ac3, dvd=args.dvd,
-                            dtv=args.dtv)
+                            dtv=args.dtv, svg=args.svg)
     except Exception as e:
         # locate/parse failure -> unknown/unsupported build (or bad input).
         # Refuse cleanly: never emit a partially-patched binary.

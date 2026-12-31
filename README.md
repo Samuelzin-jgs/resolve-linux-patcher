@@ -18,6 +18,7 @@ Based on [josephg/resolve-aacfix] (AAC for MP4/MOV/MKV), extended to **Resolve
 | **MPEG-1/2 audio (MP2, DVD)** in `.mov` / `.mp4` | "Linear PCM" noise | plays, in sync |
 | **MPEG-1/2 audio (MP2, DVD)** in `.mkv` | not imported | plays, in sync |
 | **H.266/VVC**, **LCEVC**, **MPEG-H 3D Audio** in `.mp4` | not imported / silent | plays, after [building one library](#h266-lcevc-and-mpeg-h-experimental) |
+| **SVG** (`.svg`) | not imported | still image with transparency |
 
 Export:
 
@@ -121,7 +122,13 @@ Please read these before installing.
 - **MP3 in MKV:** synced, but the first ~23 ms of the clip are the encoder's
   priming silence.
 - To leave a part out: `./aac-patch-tree --no-opus` / `--no-ac3` / `--no-dvd` /
-  `--no-webm` / `--no-dtv`.
+  `--no-webm` / `--no-dtv` / `--no-svg`.
+- **SVG:** drawn when the clip is opened, with the longest side at 3840 pixels, so
+  zooming far in is not sharp; no animation, no `.svgz`, and images linked from
+  other files are left out (embedded ones are fine). Clip Attributes shows it as
+  WebP. Install `rsvg-convert` (package `librsvg` on Arch, `librsvg2-bin` on
+  Debian/Ubuntu, `librsvg2-tools` on Fedora): without it Resolve's own Qt draws the
+  file, and ignores clip paths, masks and filters.
 - **WebM export:** Format → WebM, Codec → VP9 (constant quality or target bit
   rate, speed 0–8), audio → Opus (32–510 kb/s). 8-bit 4:2:0, Opus mono or stereo
   at 48 kHz only. VP9 is offered only in WebM: Resolve's own MP4/MOV writers leave

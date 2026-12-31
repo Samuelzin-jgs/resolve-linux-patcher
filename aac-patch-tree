@@ -20,8 +20,10 @@
 # ship: build it with `scripts/dev-setup.sh dtv` and apply again.  --no-dtv
 # removes it.
 #
+# SVG files import as stills (--no-svg leaves that out).
+#
 # Usage:
-#   aac-patch-tree apply  [--originals keep|remove] [--no-mkv] [--no-opus] [--no-ac3] [--no-dvd] [--no-webm] [--no-dtv] [-v] <ROOT>
+#   aac-patch-tree apply  [--originals keep|remove] [--no-mkv] [--no-opus] [--no-ac3] [--no-dvd] [--no-webm] [--no-dtv] [--no-svg] [-v] <ROOT>
 #   aac-patch-tree revert <ROOT>
 #   aac-patch-tree status <ROOT>
 #
@@ -82,6 +84,7 @@ AC3=1
 DVD=1
 WEBM=1
 DTV=1
+SVG=1
 VERBOSE=0
 
 msg()  { printf '  %s\n' "$*"; }
@@ -234,6 +237,7 @@ run_patch() {
     [ "$AC3" = 1 ] && args+=(--ac3)
     [ "$DVD" = 1 ] && args+=(--dvd)
     [ "$DTV" = 1 ] && args+=(--dtv)
+    [ "$SVG" = 1 ] && args+=(--svg)
     if [ "$VERBOSE" = 1 ]; then
         AAC_E9TOOL="$E9TOOL" AAC_TRAMPOLINE="$TRAMPOLINE" PYTHONPATH="$REPO:$PYLIBS" \
             "$PYTHON" -m aacpatch.additive "$src" -o "$out" "${args[@]}"
@@ -592,6 +596,7 @@ main() {
             --no-dvd)  DVD=0; shift ;;
             --no-webm) WEBM=0; shift ;;
             --no-dtv)  DTV=0; shift ;;
+            --no-svg)  SVG=0; shift ;;
             -v|--verbose) VERBOSE=1; shift ;;
             -h|--help) usage 0 ;;
             --*) die "unknown option: $1" ;;
