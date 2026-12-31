@@ -523,7 +523,8 @@ DTV_SIGNATURES = [
     # push..; sub rsp,0xe0; mov r14,rdi; lea rbx,[rdi+8]; mov rdi,rbx; call getFourcc
     Signature(
         name="dtv_probe",
-        pattern="55 41 56 53 48 81 ec e0 00 00 00 49 89 fe 48 8d 5f 08 48 89 df e8 ?? ?? ?? ?? 89 c5 89 c7 e8",
+        pattern=("55 41 56 53 48 81 ec e0 00 00 00 49 89 fe 48 8d 5f 08 48 89 df e8 "
+                 "?? ?? ?? ?? 89 c5 89 c7 e8"),
         kind="ref",
         desc="MP4 opened: VP9 without vpcC is probed from its first sample",
     ),
