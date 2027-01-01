@@ -183,6 +183,7 @@ part of Resolve's UI layout, so it applies to every project.
 
 **HDR viewer on KDE.** Resolve's viewer is SDR on Linux. `src/kwin-hdr/setup.sh
 install` (offered by `install.sh`) adds a KWin effect that shows it in real HDR.
+It acts only on projects with "HDR" in their name; the others stay as they are.
 It finds the viewer by position, so it works only with Resolve maximized on a
 1920x1080 screen at 100 % scale, in the default layout of the Cut, Edit, Color and
 Deliver pages. `setup.sh remove` takes it out.
